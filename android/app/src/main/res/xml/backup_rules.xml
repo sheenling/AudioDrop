@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+   Auto Backup. The only thing worth carrying to a new phone is the settings; the ADB identity must
+   never leave the device — filesDir/adb holds the private key adbd trusts, and a restored copy on
+   another device is both useless (adbd has a different key there) and a leak.
+-->
+<full-backup-content>
+    <exclude domain="file" path="adb" />
+</full-backup-content>

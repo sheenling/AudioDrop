@@ -1,0 +1,5 @@
+﻿<resources>
+    <!-- The original indigo mark (#3E63DD). Kept independent of the light teal UI palette: this is
+         the app's identity, not a theme colour. -->
+    <color name="ic_launcher_background">#3E63DD</color>
+</resources>

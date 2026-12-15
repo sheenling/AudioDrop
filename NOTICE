@@ -1,0 +1,29 @@
+AudioDrop
+Copyright 2026 the AudioDrop authors
+
+AudioDrop is derived from audio-share (https://github.com/mkckr0/audio-share),
+licensed under the Apache License, Version 2.0. The desktop capture/transport
+core and the Android app's UI, networking, playback and settings code are based
+on audio-share. The full licence text is in LICENSE; a copy of the upstream
+licence is kept in desktop/LICENSE.audio-share.
+
+Design references (no code copied):
+
+* VirtuMic (https://github.com/mc-playground/VirtuMic), MIT — wireless-ADB
+  pairing flow and shell-identity injection.
+* Shellom, MIT — privilege/injection channel selection.
+
+Runtime dependencies (Android):
+
+* Shizuku API (https://github.com/RikkaApps/Shizuku-API), MIT — optional shell
+  identity.
+* Kadb (https://github.com/flyfishxu/Kadb), Apache-2.0 — wireless ADB pairing.
+* Conscrypt (https://conscrypt.org/), Apache-2.0 — TLS for ADB pairing.
+
+Android runtime libraries from Google Maven / Maven Central: AndroidX, Jetpack
+Compose and Media3 (Apache-2.0), the Kotlin standard library and coroutines
+(Apache-2.0), Ktor (Apache-2.0), and protobuf-kotlin-lite (BSD-3-Clause). See
+those projects for the full notices.
+
+Desktop dependencies, linked statically via vcpkg: asio, spdlog, fmt, protobuf,
+wil, imgui. See those projects for their licences.

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+   Android 12+ backup rules. Same reasoning as backup_rules.xml: settings may travel, the ADB private
+   key in filesDir/adb must not.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="adb" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="adb" />
+    </device-transfer>
+</data-extraction-rules>

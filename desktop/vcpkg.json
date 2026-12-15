@@ -1,0 +1,17 @@
+﻿{
+  "name": "audiodrop-desktop",
+  "version-string": "0.1.1",
+  "builtin-baseline": "a06f181f28277b10436c3d239af078d6d0c1bc32",
+  "dependencies": [
+    "asio",
+    "spdlog",
+    "fmt",
+    "protobuf",
+    "wil",
+    {
+      "name": "imgui",
+      "features": [ "dx11-binding", "win32-binding" ]
+    }
+  ]
+}
+

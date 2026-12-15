@@ -1,0 +1,22 @@
+﻿<resources>
+    <string name="app_name" translatable="false">AudioDrop</string>
+
+    <!-- Network Config Defaults -->
+    <string name="default_host" translatable="false">192.168.</string>
+    <integer name="default_port" translatable="false">42730</integer>
+
+    <!-- Audio Config Defaults -->
+    <string name="default_volume" translatable="false">1</string>
+    <string name="default_buffer_scale" translatable="false">1</string>
+    <string name="default_loudness_enhancer" translatable="false">0</string>
+    <!-- Jitter/pre-buffer. 0 keeps the core path untouched; the user can raise it. -->
+    <string name="default_prebuffer_ms" translatable="false">0</string>
+
+    <!-- App Settings Defaults -->
+    <bool name="default_auto_reconnect" translatable="false">true</bool>
+    <bool name="default_wifi_high_perf" translatable="false">false</bool>
+    <!-- Low latency is on by default; the player falls back to a normal track if the device says no. -->
+    <bool name="default_low_latency" translatable="false">true</bool>
+    <!-- Inject resampling defaults on: with it off, non-48 kHz streams are rejected as in the old version and injection is unusable. -->
+    <bool name="default_inject_resample" translatable="false">true</bool>
+</resources>

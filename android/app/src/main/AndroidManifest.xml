@@ -1,0 +1,154 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- Uplink (phone mic → PC). RECORD_AUDIO is a while-in-use permission, so capture may only be
+         started from a visible Activity; FOREGROUND_SERVICE_MICROPHONE is new in API 34, older
+         systems ignore the unknown permission name. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- The uplink's "phone speaker" lane uses AudioPlaybackCapture and needs a MediaProjection
+         grant; Android 14 additionally requires declaring the mediaProjection foreground type. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- Pairing runs in a foreground service of type connectedDevice: the notification has to stay
+         alive while the user is inside the system's pairing dialog, which is several seconds. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+
+    <!-- Package visibility: the Injection page lists launcher apps and "all apps" enumerates packages
+         that declare RECORD_AUDIO. Without this, Android 11+ hides most of them. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <!-- Shizuku: needed on Android 11+ for pingBinder()/checkSelfPermission() to see it. -->
+        <package android:name="moe.shizuku.privileged.api" />
+        <!-- Wireless debugging screen: the pairing notification deep-links into it. -->
+        <package android:name="com.android.settings" />
+    </queries>
+    <!-- getInstalledApplications() on Android 11+ only returns visible packages. The target picker
+         must list voice recorders that have no launcher icon, so it opts into the full list. -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+    <!-- Settings → overlay: the switch opens the system overlay screen; the permission itself is what
+         the user grants there. FloatingService draws the status ball. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+
+    <application
+        android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:enableOnBackInvokedCallback="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.App"
+        tools:targetApi="35">
+
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+            </intent-filter>
+        </activity>
+
+        <!-- mediaPlayback only: playback itself never opens the mic. Declaring microphone would make
+             the platform demand "in-use" recording permission at startForeground, so speaker-only
+             playback would throw SecurityException once the user denied RECORD_AUDIO. Mic capture
+             belongs to UplinkService below. exported="false": the three in-app clients (MainActivity /
+             QsTileService / FloatingService) connect by explicit component + same UID, so no export is
+             needed — exporting would let any app bind in and send ACTION_STOP_SERVICE /
+             ACTION_RECEIVE_*. System media controls (notification, lockscreen, resume) go through the
+             platform MediaSession, not this binder. -->
+        <service
+            android:name=".service.PlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback">
+            <intent-filter>
+                <action android:name="androidx.media3.session.MediaSessionService" />
+            </intent-filter>
+        </service>
+
+        <!-- Uplink-dedicated foreground service: type microphone keeps mic capture alive with the
+             screen off, mediaProjection keeps the speaker lane alive with the screen off (mandatory
+             since Android 14). Separate from PlaybackService because MediaSessionService is stopped by
+             the system when nothing plays. -->
+        <service
+            android:name=".service.UplinkService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|mediaProjection" />
+
+        <service
+            android:name=".service.QsTileService"
+            android:exported="true"
+            android:icon="@drawable/play_circle_white"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="true" />
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
+
+        <!-- Shizuku: the provider is how the Shizuku app discovers this one. The permission is what
+             it asks the user to grant. -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <!-- Pairing: the notification carries the 6-digit RemoteInput, so the system pairing dialog
+             never has to be left. connectedDevice is the matching foreground type. -->
+        <service
+            android:name=".inject.PairingService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <!-- Floating ball: needs a foreground service of type specialUse, otherwise Android 12+ tears an
+             overlay that lives outside the activity down. -->
+        <service
+            android:name=".service.FloatingService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps a small always-on-top status dot for the running audio session" />
+        </service>
+    </application>
+
+    <!-- Injection entry point: started by InjectionChannel over wireless ADB, Shizuku or su
+         via `am instrument`. functionalTest=true is what lets it run against this
+         non-debuggable release build; removing the element breaks all three routes. -->
+    <instrumentation
+        android:name=".inject.InjectInstrumentation"
+        android:functionalTest="true"
+        android:targetPackage="io.github.mkckr0.audio_share_app"
+        android:label="AudioDrop injection attempt" />
+</manifest>

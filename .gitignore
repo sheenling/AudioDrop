@@ -1,0 +1,25 @@
+# --- build outputs ---
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+desktop/app/out/
+desktop/vcpkg_installed/
+desktop/vcpkg_download/
+desktop/package/
+
+# --- secrets: signing keys never go to the repo ---
+android/keystore.properties
+*.jks
+*.keystore
+
+# --- packaging / release artefacts ship via GitHub Releases, not the repo ---
+dist/
+
+# --- OS / editor noise ---
+Thumbs.db
+Desktop.ini
+~$*
+
+.idea/
