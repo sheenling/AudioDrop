@@ -63,7 +63,7 @@ object MicCapture {
         AUTO,
         /** Force the phone's builtin microphone. */
         BUILTIN,
-        /** Force a headset / external mic (wired, USB, Bluetooth SCO). */
+        /** Force a headset / external mic (wired or USB; Bluetooth SCO is not supported). */
         HEADSET,
     }
 
@@ -89,6 +89,11 @@ object MicCapture {
     /** String resource for a requested-but-missing device (headset unplugged etc.), for display. */
     @Volatile
     var deviceWarningRes: Int? = null
+        private set
+
+    /** True when the last routing read-back found the uplink record on the injection mix (echo). */
+    @Volatile
+    var routedToMix: Boolean = false
         private set
 
     /** Reason for the last failure, for display. null when open succeeded. */
@@ -247,12 +252,14 @@ object MicCapture {
         }
         val all = inputDevices(context)
         // Some ROMs report mic headsets only as WIRED_HEADPHONES, so accept both types.
-        // Bluetooth: SCO only — A2DP is output-only and has no microphone.
+        // Bluetooth SCO is deliberately NOT offered: using it needs SCO activation
+        // (setCommunicationDevice/startBluetoothSco) plus BLUETOOTH_CONNECT/MODIFY_AUDIO_SETTINGS,
+        // which this app does not implement — a SCO entry would only fall back to the built-in mic
+        // silently. A2DP is output-only and has no microphone.
         val headsets = all.filter {
             it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                 it.type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET ||
                 it.type == android.media.AudioDeviceInfo.TYPE_USB_DEVICE ||
-                it.type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
                 it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES
         }
         return when (input) {
@@ -277,6 +284,7 @@ object MicCapture {
         lastError = null
         deviceWarningRes = null
         actualDevice = null
+        routedToMix = false
         appContext = context.applicationContext
 
         if (!hasPermission(context)) {
@@ -447,10 +455,28 @@ object MicCapture {
     /**
      * Reads back the real routing after recording starts: `setPreferredDevice` is only a request,
      * and only `getRoutedDevice()` reflects the device actually in use.
+     *
+     * While injecting, a record that somehow landed on the injection mix (REMOTE_SUBMIX) — possible
+     * on Android 12/13, where the mix rule is OR'ed and `EXCLUDE_UID` cannot exclude us — would
+     * send the PC's own audio back to the PC. Re-pin to a real input once and log the outcome.
      */
+    @SuppressLint("InlinedApi")
     fun readRoutedDevice(record: AudioRecord) {
         val ctx = appContext ?: return
-        actualDevice = runCatching { describe(ctx, record.routedDevice) }.getOrNull()
-        Log.i(TAG, "routed device=${actualDevice ?: "unknown"}")
+        var dev = runCatching { record.routedDevice }.getOrNull()
+        if (io.github.mkckr0.audio_share_app.inject.InjectRuntime.isAttached &&
+            dev?.type == android.media.AudioDeviceInfo.TYPE_REMOTE_SUBMIX
+        ) {
+            Log.w(TAG, "uplink recorder is on the injection mix; re-pinning to a real input")
+            pinAwayFromMix(record, activeInput)
+            runCatching { Thread.sleep(120) }
+            dev = runCatching { record.routedDevice }.getOrNull()
+            if (dev?.type == android.media.AudioDeviceInfo.TYPE_REMOTE_SUBMIX) {
+                Log.w(TAG, "uplink recorder still on the injection mix after re-pin (echo possible)")
+            }
+        }
+        routedToMix = dev?.type == android.media.AudioDeviceInfo.TYPE_REMOTE_SUBMIX
+        actualDevice = runCatching { describe(ctx, dev) }.getOrNull()
+        Log.i(TAG, "routed device=${actualDevice ?: "unknown"} mix=$routedToMix")
     }
 }

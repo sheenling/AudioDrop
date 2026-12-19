@@ -10,7 +10,7 @@ Unicode true
 !include "LogicLib.nsh"
 
 !define APPNAME      "AudioDrop"
-!define APPVERSION   "0.1.1"
+!define APPVERSION   "0.2.0"
 !define PUBLISHER    "sheenling"
 !define UNINSTKEY    "AudioDrop"
 !define EXE          "audiodrop.exe"
@@ -81,6 +81,8 @@ Section "!$(SecCore)" SEC_CORE
     SetOutPath "$INSTDIR"
     File "${BUNDLEDIR}\audiodrop.exe"
     File "${BUNDLEDIR}\README.txt"
+    File "${BUNDLEDIR}\LICENSE.txt"
+    File "${BUNDLEDIR}\THIRD-PARTY-NOTICES.txt"
     WriteUninstaller "$INSTDIR\Uninstall.exe"
 
     ; Apps & features shows this as the installed size; without it the Size column is blank.
@@ -134,6 +136,8 @@ FunctionEnd
 Section "Uninstall"
     Delete "$INSTDIR\${EXE}"
     Delete "$INSTDIR\README.txt"
+    Delete "$INSTDIR\LICENSE.txt"
+    Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"
     Delete "$INSTDIR\settings.ini"
     Delete "$INSTDIR\audiodrop.log"
     Delete "$INSTDIR\Uninstall.exe"

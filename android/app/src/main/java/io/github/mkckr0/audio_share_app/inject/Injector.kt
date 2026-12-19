@@ -31,6 +31,10 @@ class InjectionSession(
     val format: AudioFormat,
 ) {
     fun unregister(context: Context) {
+        // Full cleanup for a session whose track was never handed to InjectRuntime (failure paths
+        // before attach, and a fresh policy whose swap was refused). Once a track is attached it
+        // belongs to InjectRuntime, which releases it on the writer thread only; teardown and
+        // retake must call [unregisterPolicy] instead, never touch the track here.
         try {
             track?.let {
                 it.stop()
@@ -38,6 +42,11 @@ class InjectionSession(
             }
         } catch (_: Throwable) {
         }
+        unregisterPolicy(context)
+    }
+
+    /** Unregisters the AudioPolicy only; the AudioTrack is owned and released by InjectRuntime. */
+    fun unregisterPolicy(context: Context) {
         try {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             AudioManager::class.java
@@ -139,73 +148,49 @@ object Injector {
     /**
      * Lifts the hidden-API restriction for this process.
      *
-     * The same call is made before touching VMRuntime/AudioMix internals (a common Android trick).
-     * It is a no-op on builds where the exemption is not available;
-     * the caller decides whether that matters.
+     * Called before touching VMRuntime / AudioMix / AudioPolicy internals. HiddenApiBypass is the
+     * primary route (see below); the direct VMRuntime reflection is only a fallback for ROMs /
+     * emulator images where non-SDK enforcement is relaxed. On stock Android 12-15 phones it is
+     * blocked even for targetSdk 31-35 apps and the injection would otherwise fail with
+     * NoSuchMethodException.
      */
     fun tryExemptHiddenApi(): Boolean {
         if (hiddenApiExempt) {
             return true
         }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+            // Non-SDK interface enforcement only exists from Android 9 (API 28).
+            hiddenApiExempt = true
+            return true
+        }
+        // Stock Android 12-15 phones enforce non-SDK restrictions for targetSdk 31+ apps, and the
+        // old VMRuntime.setHiddenApiExemptions call is itself a hidden method: on a real phone it
+        // throws NoSuchMethodException, so every AudioMixingRule/AudioMix/AudioPolicy lookup below
+        // fails too. Only emulator/engineering builds with the policy switched off let that call
+        // through. HiddenApiBypass (LSPosed, pure Java, API 28+) writes ART's exemption list via
+        // Unsafe, which works on user builds of Android 12-16. It already ships in the APK as
+        // kadb-android's transitive dependency (same group kept in proguard-rules.pro), so no new
+        // dependency is needed here.
+        hiddenApiExempt = runCatching {
+            org.lsposed.hiddenapibypass.HiddenApiBypass.setHiddenApiExemptions("")
+        }.getOrDefault(false)
+        if (hiddenApiExempt) {
+            Log.i(TAG, "hidden-API exemptions lifted (HiddenApiBypass)")
+            return true
+        }
+        // Legacy fallback for ROMs / emulator images where direct reflection is still permitted.
         hiddenApiExempt = try {
             val vm = Class.forName("dalvik.system.VMRuntime")
             val runtime = vm.getMethod("getRuntime").invoke(null)
             vm.getMethod("setHiddenApiExemptions", Array<String>::class.java)
                 .invoke(runtime, arrayOf("L"))
-            Log.i(TAG, "hidden-API exemptions lifted (\"L\")")
+            Log.i(TAG, "hidden-API exemptions lifted (legacy VMRuntime, \"L\")")
             true
         } catch (t: Throwable) {
             Log.w(TAG, "hidden-API exemption failed: ${t.javaClass.simpleName}: ${t.message}")
             false
         }
         return hiddenApiExempt
-    }
-
-    /**
-     * Expands the selected uids to the actual uids of all packages under them. QQ/WeChat record in
-     * `:audio`/`:record` subprocesses sharing the main uid, so uid matching already covers them;
-     * this is defensive — some ROMs give the same app's processes different uids (work profile,
-     * vendor isolation) and matching only the main uid misses the recording one. Lookup goes by
-     * package-name prefix (`com.tencent.mm` matches `com.tencent.mm:audio`, Android's `pkg:process`
-     * naming), not by uid, because `getPackagesForUid` only returns packages sharing that exact
-     * uid. Costs one `getInstalledPackages`, once per policy registration, never on the hot path.
-     */
-    private fun expandSharedUids(context: Context, uids: Set<Int>): Set<Int> {
-        if (uids.isEmpty()) {
-            return uids
-        }
-        val pm = context.packageManager
-        // First collect the package names of the selected uids.
-        val selectedPackages: Set<String> = uids.flatMap { uid ->
-            val names: List<String> = runCatching {
-                pm.getPackagesForUid(uid)?.toList() ?: emptyList()
-            }.getOrDefault(emptyList())
-            names
-        }.toSet()
-        if (selectedPackages.isEmpty()) {
-            return uids
-        }
-        val result = HashSet<Int>(uids.size * 2)
-        result.addAll(uids)
-        @Suppress("DEPRECATION")
-        val installed: List<android.content.pm.PackageInfo> = runCatching {
-            pm.getInstalledPackages(android.content.pm.PackageManager.GET_PERMISSIONS)
-        }.getOrDefault(emptyList())
-        for (pkg in installed) {
-            val name = pkg.packageName
-            // Same name or same app's subprocess only: `com.foo` matches `com.foo:audio` but not
-            // `com.foobar` (the split must be exactly at the separator).
-            val related = selectedPackages.any { sel ->
-                name == sel || name.startsWith("$sel:")
-            }
-            if (related) {
-                pkg.applicationInfo?.uid?.let { result.add(it) }
-            }
-        }
-        if (result.size != uids.size) {
-            Log.i(TAG, "expanded ${uids.size} selected uid(s) to ${result.size} (shared/sub-process packages)")
-        }
-        return result
     }
 
     private fun intField(cls: Class<*>, name: String): Int =
@@ -225,7 +210,9 @@ object Injector {
             "audio-policy injection needs Android 10+"
         }
         require(allApps || targetUids.isNotEmpty()) { "no target app selected" }
-        tryExemptHiddenApi()
+        if (!tryExemptHiddenApi()) {
+            throw InjectionError("hidden-API exemption failed; AudioPolicy internals stay blocked on this ROM")
+        }
         val c = loadClasses()
 
         val ruleBuilder = try {
@@ -332,10 +319,9 @@ object Injector {
                 }
             }
         } else {
-            // Per-app mode: match only the selected apps. Expanding selected uids to same-prefix
-            // packages covers ROMs where an app's processes have separate uids (a safety net —
-            // subprocesses normally share the uid).
-            expandedUids = expandSharedUids(context, targetUids)
+            // Per-app mode: match only the selected apps. Matching is by uid (app processes such as
+            // `:audio`/`:record` share their app's uid, so uid matching already covers them).
+            expandedUids = targetUids
             addUidRules(expandedUids)
             if (uidRules == 0) {
                 // Zero accepted means the selected apps are not on this user — must error out.

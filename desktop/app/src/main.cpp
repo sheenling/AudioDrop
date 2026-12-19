@@ -30,9 +30,11 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 #include "audio_manager.hpp"
 #include "client.pb.h"
 #include "network_manager.hpp"
+#include "pcm_v2.hpp"
 
 #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/spdlog.h>
+#include <fmt/format.h>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -135,7 +137,10 @@ static void tray_menu()
 struct Settings {
     int page = 0;
     std::string endpoint_id = "default";
-    int encoding = 4; // audio_manager::encoding_t: 4 = signed 16-bit, the phone's zero-conversion format
+    int encoding = 4; // audio_manager::encoding_t: 4 = 16-bit default; 2 float, 3 8-bit, 5 24-bit, 6 32-bit
+    int frame_ms_x10 = 75; // PCM frame length: 50 = 5 ms, 75 = 7.5 ms (high depths auto-fit)
+    int codec = 0;    // v2 codec: 0 = PCM (default), 1 = Opus; applies after stop + start
+    int proto_version = 2; // wire protocol: 2 = PCM v2 (default), 1 = legacy raw PCM v1
     int channels = 0;
     int sample_rate = 0;
     int source_kind = 0; // 0 = render loopback (system sound), 1 = recording endpoint (mic)
@@ -156,6 +161,22 @@ struct Settings {
 };
 
 static Settings g_set;
+
+// Snapshot of what the running server was actually started with (capture format and bind
+// address are fixed for the lifetime of a run; protocol is per-connection and stays live). The UI
+// shows this for "running" values so changing a pending field never pretends to be in effect.
+struct ActiveSession {
+    bool valid = false;
+    std::string host;
+    int port = 42730;
+    std::string source_label;
+    int source_kind = 0;
+    std::string endpoint_id = "default";
+    int encoding = 4;
+    int frame_ms_x10 = 75;
+    int codec = 0;
+};
+static ActiveSession g_active;
 
 // All UI text goes through T(): Chinese first, English second. Keeping the pair at the call site
 // (instead of a key/lookup table) means a missing translation is impossible and the two strings
@@ -180,7 +201,7 @@ static std::wstring tw(const char* utf8)
 }
 
 // Shown in the sidebar and the About card; kept in one place so the two can never drift.
-static const char* const kAppVersion = "0.1.1";
+static const char* const kAppVersion = "0.2.0";
 // The releases page is the one "where do I get updates" answer the app gives.
 static const wchar_t* const kReleasesUrl = L"https://github.com/sheenling/AudioDrop/releases";
 static std::shared_ptr<audio_manager> g_audio;
@@ -321,11 +342,16 @@ static void load_config()
         } else if (k == "endpoint") {
             g_set.endpoint_id = v;
         } else if (k == "encoding") {
-            // enc_values = {0,2,4,5,6,3}: 0 follow device, 2 float, 4 16-bit, 5 24-bit, 6 32-bit, 3 8-bit.
-            // 1 (ENCODING_INVALID) or anything else can only come from a corrupted file; letting it
-            // through makes the capture thread fail with "the requested sample format is not valid".
+            // {2 float32, 3 8-bit, 4 16-bit, 5 24-bit, 6 32-bit}; 0 (legacy "follow device") and
+            // anything unknown normalize to 16-bit, the recommended default.
             int enc = std::atoi(v.c_str());
-            g_set.encoding = (enc == 0 || enc == 2 || enc == 3 || enc == 4 || enc == 5 || enc == 6) ? enc : 0;
+            g_set.encoding = (enc == 2 || enc == 3 || enc == 4 || enc == 5 || enc == 6) ? enc : 4;
+        } else if (k == "frame_ms_x10") {
+            g_set.frame_ms_x10 = std::atoi(v.c_str()) == 50 ? 50 : 75;
+        } else if (k == "codec") {
+            g_set.codec = std::atoi(v.c_str()) == 1 ? 1 : 0;
+        } else if (k == "proto_version") {
+            g_set.proto_version = std::atoi(v.c_str()) == 1 ? 1 : 2;
         } else if (k == "channels") {
             // 0 = follow device, 1 = mono, 2 = stereo. Clamp: an invalid channel count makes WASAPI
             // reject the format and capture dies silently right after start.
@@ -378,6 +404,9 @@ static void save_config()
     out << "page=" << g_set.page << "\n";
     out << "endpoint=" << g_set.endpoint_id << "\n";
     out << "encoding=" << g_set.encoding << "\n";
+    out << "frame_ms_x10=" << g_set.frame_ms_x10 << "\n";
+    out << "codec=" << g_set.codec << "\n";
+    out << "proto_version=" << g_set.proto_version << "\n";
     out << "channels=" << g_set.channels << "\n";
     out << "sample_rate=" << g_set.sample_rate << "\n";
     out << "source_kind=" << g_set.source_kind << "\n";
@@ -455,6 +484,9 @@ static void load_uplink_endpoints()
         auto alt = uplink_alternative_device();
         if (!alt.empty()) {
             g_set.uplink_device = alt;
+            if (g_net) {
+                g_net->set_uplink_device(alt);
+            }
             spdlog::info("uplink auto-switched away from the capture endpoint: {}", alt);
         }
     }
@@ -464,14 +496,15 @@ static void load_uplink_endpoints()
 // Windows would pick as the best interface instead.
 static std::string dial_address()
 {
-    if (!g_set.host.empty() && g_set.host != "0.0.0.0") {
-        return g_set.host;
+    const std::string& host = g_active.valid ? g_active.host : g_set.host;
+    if (!host.empty() && host != "0.0.0.0") {
+        return host;
     }
     std::string def = network_manager::get_default_address();
     if (!def.empty()) {
         return def;
     }
-    return g_addresses.empty() ? g_set.host : g_addresses.front();
+    return g_addresses.empty() ? host : g_addresses.front();
 }
 
 static std::string endpoint_label(const std::string& id, const std::string& name)
@@ -526,6 +559,18 @@ static bool is_running()
     return g_net && g_net->is_running();
 }
 
+// Port shown to the phone: the port the server is actually bound to while running, otherwise the
+// value that will be used on the next start.
+static int display_port()
+{
+    return g_active.valid ? g_active.port : g_set.port;
+}
+
+static std::string display_source_label()
+{
+    return g_active.valid ? g_active.source_label : endpoint_display();
+}
+
 // Capture can die while the socket still listens (device unplugged, exclusive-mode grab). The
 // server would then look "running" and send nothing, so the status page treats that as a fault.
 static std::string capture_error()
@@ -541,6 +586,7 @@ static void server_start()
     if (!g_net) {
         g_net = std::make_shared<network_manager>(g_audio);
     }
+    g_active = ActiveSession{};
     g_audio->clear_capture_error();
     audio_manager::capture_config cfg;
     cfg.endpoint_id = g_set.endpoint_id;
@@ -548,6 +594,14 @@ static void server_start()
     cfg.channels = g_set.channels;
     cfg.sample_rate = g_set.sample_rate;
     cfg.loopback = g_set.source_kind == 0;
+    cfg.frame_ms_x10 = g_set.frame_ms_x10;
+    // Send sample format is 48 kHz / stereo; bit depth, frame length and codec are applied when
+    // the capture thread builds its framer (stop + start). Protocol version can switch live.
+    cfg.proto_version = g_set.proto_version == 1 ? 1 : 2;
+    cfg.codec = (cfg.proto_version == 1 || g_set.codec != 1)
+                    ? audio_manager::codec_t::codec_pcm
+                    : audio_manager::codec_t::codec_opus;
+    cfg.opus_bitrate = 160000;
     // The uplink renderers are configured per start, same as capture: changing them mid-session
     // would mean reopening a device the phone is actively streaming into.
     g_net->set_uplink_device(g_set.uplink_device);
@@ -558,9 +612,19 @@ static void server_start()
     g_net->set_uplink_gain(1, g_set.uplink_out_gain / 100.0f);
     try {
         g_net->start_server(g_set.host, (uint16_t)g_set.port, cfg);
+        g_active.valid = true;
+        g_active.host = g_set.host;
+        g_active.port = g_set.port;
+        g_active.source_label = endpoint_display();
+        g_active.source_kind = g_set.source_kind;
+        g_active.endpoint_id = g_set.endpoint_id;
+        g_active.encoding = g_set.encoding;
+        g_active.frame_ms_x10 = g_set.frame_ms_x10;
+        g_active.codec = cfg.codec == audio_manager::codec_t::codec_opus ? 1 : 0;
         g_last_error.clear();
         save_config();
     } catch (const std::exception& e) {
+        g_active = ActiveSession{};
         g_last_error = e.what();
         spdlog::error("start failed: {}", e.what());
     }
@@ -575,6 +639,7 @@ static void server_stop()
             g_last_error = e.what();
         }
     }
+    g_active = ActiveSession{};
 }
 
 // ---------------------------------------------------------------- fonts / style
@@ -1146,7 +1211,7 @@ static void page_status()
             ImGui::TextUnformatted(cap_err.c_str());
         } else if (running) {
             snprintf(line, sizeof(line), T("监听 %s:%d", "Listening on %s:%d"),
-                     dial_address().c_str(), g_set.port);
+                     dial_address().c_str(), display_port());
             ImGui::TextUnformatted(line);
         } else {
             ImGui::TextUnformatted(T("选好音源和监听地址后点启动",
@@ -1155,7 +1220,7 @@ static void page_status()
         ImGui::PopStyleColor();
 
         ImGui::PushStyleColor(ImGuiCol_Text, kDim);
-        snprintf(line, sizeof(line), T("音源  %s", "Source  %s"), endpoint_display().c_str());
+        snprintf(line, sizeof(line), T("音源  %s", "Source  %s"), display_source_label().c_str());
         ImGui::TextUnformatted(line);
         ImGui::PopStyleColor();
         ImGui::PopTextWrapPos();
@@ -1216,11 +1281,11 @@ static void page_status()
     card_title(T("手机端填这个地址", "Type this address on the phone"));
     const std::string addr = dial_address();
     ImGui::PushFont(g_font_h1);
-    ImGui::Text("%s:%d", addr.empty() ? T("电脑的局域网 IP", "PC LAN IP") : addr.c_str(), g_set.port);
+    ImGui::Text("%s:%d", addr.empty() ? T("电脑的局域网 IP", "PC LAN IP") : addr.c_str(), display_port());
     ImGui::PopFont();
     ImGui::SameLine(0, sc(14));
     if (ImGui::Button(T("复制", "Copy"), sz(72, 32))) {
-        std::string s = addr + ":" + std::to_string(g_set.port);
+        std::string s = addr + ":" + std::to_string(display_port());
         ImGui::SetClipboardText(s.c_str());
     }
     // The hint sits after the Copy button and is allowed to wrap under it: at the 900 px window
@@ -1322,91 +1387,179 @@ static void page_send()
 
     card_begin("##format");
     card_title(T("音频格式", "Audio format"));
-    const char* enc_items[] = { T("跟随设备（推荐）", "Follow device"), "32-bit float", "16-bit", "24-bit", "32-bit", "8-bit" };
-    const int enc_values[] = { 0, 2, 4, 5, 6, 3 };
-    const char* ch_items[] = { T("跟随设备", "Follow device"), T("单声道", "Mono"), T("立体声", "Stereo") };
-    const char* sr_items[] = { T("跟随设备", "Follow device"), "44100 Hz", "48000 Hz", "96000 Hz" };
-    const int sr_values[] = { 0, 44100, 48000, 96000 };
+    muted(T("发送格式为 48000 Hz / 立体声；电脑按设备原生混音格式采集后转换为所选位深发送。"
+            "默认 16-bit 时手机端零转换直写；8-bit 省带宽但底噪明显；24/32-bit/float 用于调试/兼容，"
+            "手机会转回 16-bit 播放，帧长自动缩短以避免 UDP 分片。",
+            "The send format is 48000 Hz / stereo; the PC captures the device's native mix format "
+            "and converts it to the selected bit depth. At the default 16-bit the phone writes it "
+            "with zero conversion; 8-bit saves bandwidth but is audibly noisy; 24/32-bit/float are "
+            "debug/compat options (the phone converts back to 16-bit and the frame length shrinks "
+            "so one frame still fits a datagram)."));
+    ImGui::Dummy(ImVec2(0, 6 * g_scale));
 
+    const char* proto_items[] = {
+        T("PCM v2（默认：帧头 + 抖动缓冲 + 丢包隐藏）", "PCM v2 (default: framed + jitter buffer + PLC)"),
+        T("PCM v1（旧版兼容：裸 PCM，无帧头）", "PCM v1 (legacy: raw PCM, no header)"),
+    };
+    int proto_idx = g_set.proto_version == 1 ? 1 : 0;
+    muted(T("协议版本", "Protocol"));
+    ImGui::SetNextItemWidth(sc(420));
+    if (ImGui::Combo("##proto", &proto_idx, proto_items, 2)) {
+        g_set.proto_version = proto_idx == 1 ? 1 : 2;
+        // Protocol only affects the handshake, so it applies live on the next connection.
+        if (g_net) {
+            g_net->set_protocol_version(g_set.proto_version);
+        }
+        save_config();
+    }
+    muted(T("新版手机配新版电脑默认用 PCM v2；任一端是旧版（0.1.1）时会自动退回 PCM v1。"
+            "这里可手动强制 v1 排查兼容问题；不用重启服务，下次连接生效。",
+            "New phones use PCM v2 with a new PC; either side being old (0.1.1) falls back to "
+            "PCM v1 automatically. Force v1 here for troubleshooting; no server restart needed, "
+            "applies on the next connection."));
+
+    const bool force_v1 = g_set.proto_version == 1;
+    const bool opus_active = !force_v1 && g_set.codec == 1;
+
+    ImGui::Dummy(ImVec2(0, 4 * g_scale));
+    const char* enc_items[] = {
+        T("16-bit（默认，推荐，手机零转换）", "16-bit (default, recommended, zero conversion on phone)"),
+        T("8-bit（省流/语音，底噪明显，带宽约减半）", "8-bit (low bandwidth / voice, clearly hissy, ~half bandwidth)"),
+        T("24-bit（调试/兼容，手机转回 16-bit）", "24-bit (debug/compat, phone converts back to 16-bit)"),
+        T("32-bit（调试/兼容，手机转回 16-bit）", "32-bit (debug/compat, phone converts back to 16-bit)"),
+        T("32-bit float（调试/兼容，手机转回 16-bit）", "32-bit float (debug/compat, phone converts back to 16-bit)"),
+    };
+    const int enc_values[] = { 4, 3, 5, 6, 2 };
     int enc_idx = 0;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 5; i++) {
         if (enc_values[i] == g_set.encoding) {
             enc_idx = i;
         }
     }
-    int ch_idx = g_set.channels == 1 ? 1 : (g_set.channels == 2 ? 2 : 0);
-    int sr_idx = 0;
-    for (int i = 0; i < 4; i++) {
-        if (sr_values[i] == g_set.sample_rate) {
-            sr_idx = i;
-        }
-    }
-
-    // Three columns laid out by hand rather than with BeginTable: table cells do not share a start
-    // Y with the first column, which left the Encoding control sitting a few pixels above the other two.
-    const float gap = sc(24);
-    const float colw = (ImGui::GetContentRegionAvail().x - gap * 2) / 3;
-    const float x0 = ImGui::GetCursorPosX();
-    muted(T("编码", "Encoding"));
-    ImGui::SameLine(x0 + colw + gap);
-    muted(T("声道", "Channels"));
-    ImGui::SameLine(x0 + (colw + gap) * 2);
-    muted(T("采样率", "Sample rate"));
-
-    ImGui::SetNextItemWidth(colw);
-    if (ImGui::Combo("##enc", &enc_idx, enc_items, 6)) {
+    muted(T("编码位深（PCM）", "Bit depth (PCM)"));
+    ImGui::BeginDisabled(opus_active);
+    ImGui::SetNextItemWidth(sc(420));
+    if (ImGui::Combo("##encoding", &enc_idx, enc_items, 5)) {
         g_set.encoding = enc_values[enc_idx];
+        save_config();
     }
-    ImGui::SameLine(x0 + colw + gap);
-    ImGui::SetNextItemWidth(colw);
-    if (ImGui::Combo("##ch", &ch_idx, ch_items, 3)) {
-        // 0 = follow device, 1 = mono, 2 = stereo. Store the explicit index, not the channel
-        // count: deriving ch_idx back from channels==1/2 round-trips today but breaks the day a
-        // "5.1" entry is added, and the config would then mean "dropdown item" not "channels".
-        static const int ch_values[] = { 0, 1, 2 };
-        g_set.channels = ch_values[ch_idx];
-    }
-    ImGui::SameLine(x0 + (colw + gap) * 2);
-    ImGui::SetNextItemWidth(colw);
-    if (ImGui::Combo("##sr", &sr_idx, sr_items, 4)) {
-        g_set.sample_rate = sr_values[sr_idx];
-    }
+    ImGui::EndDisabled();
 
-    ImGui::Dummy(ImVec2(0, 6 * g_scale));
-    if (g_set.source_kind == 1) {
-        muted(T("麦克风一般只支持自己的原生格式；不支持的组合会自动回退到设备混音格式。",
-                "Microphones usually only offer their native format; unsupported combinations fall back "
-                "to the device mix format."));
-    } else {
-        muted(T("建议 48000 Hz / 立体声。系统声音只能按设备混音格式采集，单声道请求通常会被合并成立体声。",
-                "48000 Hz / stereo recommended. Loopback capture must use the device mix format; mono "
-                "requests are usually folded back into stereo."));
+    const char* frame_items[] = {
+        T("7.5 ms（默认）", "7.5 ms (default)"),
+        T("5 ms（更低延迟，包更多）", "5 ms (lower latency, more packets)"),
+    };
+    const int frame_values[] = { 75, 50 };
+    int frame_idx = g_set.frame_ms_x10 == 50 ? 1 : 0;
+    muted(T("帧长（PCM）", "Frame length (PCM)"));
+    ImGui::BeginDisabled(opus_active);
+    ImGui::SetNextItemWidth(sc(320));
+    if (ImGui::Combo("##frame_ms", &frame_idx, frame_items, 2)) {
+        g_set.frame_ms_x10 = frame_values[frame_idx];
+        save_config();
     }
-    // When the device rejects the selected format and uses another, say so: otherwise the PC
-    // shows "mono" while the phone receives "32-bit float stereo" and it reads as a bug. WASAPI
-    // shared-mode loopback only accepts the mix format — the fix is showing the fallback honestly.
+    ImGui::EndDisabled();
+
+    const char* codec_items[] = {
+        T("PCM（默认，无损零编解码）", "PCM (default, lossless, no codec)"),
+        T("Opus（可选，省流 / 弱网更稳）", "Opus (optional, lower bandwidth / weaker networks)"),
+    };
+    // Opus needs the phone's JNI codec, which is bundled in 0.2.0 APKs; old phones still fall back.
+    int codec_idx = (force_v1 || g_set.codec != 1) ? 0 : 1;
+    muted(T("传输编码（Opus 仅 PCM v2）", "Transport codec (Opus is PCM v2 only)"));
+    ImGui::BeginDisabled(force_v1);
+    ImGui::SetNextItemWidth(sc(320));
+    if (ImGui::Combo("##codec", &codec_idx, codec_items, 2)) {
+        g_set.codec = codec_idx;
+        save_config();
+    }
+    ImGui::EndDisabled();
+
+    const bool running_now = is_running();
+    muted(T("位深、帧长、编码由电脑端选择、手机跟随；修改后需「停止」再「启动」服务才生效（协议版本除外）。",
+            "Bit depth, frame length and codec are chosen on the PC and followed by the phone; "
+            "stop and start the server after changing them (protocol version applies on reconnect)."));
+
+    auto bits_text = [](const audio_manager::wire_pcm_format_t& w) {
+        return w.is_float ? std::string("32-bit float") : fmt::format("{}-bit", w.bits);
+    };
+    ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+    if (running_now && g_active.valid) {
+        // Show what the running capture was actually started with — not the pending combo values,
+        // which only take effect after Stop + Start.
+        const auto wire_act = audio_manager::wire_pcm_format((audio_manager::encoding_t)g_active.encoding);
+        const int frame_act = g_active.codec == 1
+                                  ? 100
+                                  : pcm_v2::fit_frame_ms_x10(wire_act.bits, wire_act.is_float, 2,
+                                                             g_active.frame_ms_x10, 48000);
+        const int samples_act = 48000 * frame_act / 10000;
+        const int bytes_act = samples_act * 2 * (wire_act.is_float ? 4 : wire_act.bits / 8);
+        if (g_active.codec == 1) {
+            ImGui::TextWrapped(T("运行中：Opus（固定 10 ms 帧 / 约 160 kbps 立体声；新版手机已内置解码/编码，"
+                                 "旧版手机不支持时自动回退 PCM v2。位深对 Opus 不适用，始终 16-bit PCM 输入）。",
+                                 "Running: Opus (fixed 10 ms frames / ~160 kbps stereo; current phones bundle "
+                                 "the decoder/encoder, older phones fall back to PCM v2. Bit depth does not "
+                                 "apply, always 16-bit PCM input)."));
+        } else {
+            ImGui::TextWrapped(T("运行中：PCM %s / 实际帧长 %.1f ms（%d 采样）/ %d B 载荷，约 %.0f 包/秒。",
+                                 "Running: PCM %s / effective frame %.1f ms (%d samples) / %d B payload, ~%.0f packets/s."),
+                               bits_text(wire_act).c_str(), frame_act / 10.0, samples_act, bytes_act,
+                               10000.0 / frame_act);
+        }
+        if (g_active.encoding != g_set.encoding || g_active.frame_ms_x10 != g_set.frame_ms_x10 ||
+            g_active.codec != g_set.codec) {
+            ImGui::PopStyleColor();
+            ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+            ImGui::TextWrapped(T("上面的位深/帧长/编码选择与正在运行的格式不同：需「停止」→「启动」后生效，当前仍按上面显示的运行格式发送。",
+                                 "The selected bit depth / frame length / codec differs from the running "
+                                 "format: it applies only after Stop then Start; the current stream keeps "
+                                 "running as shown above."));
+        }
+    } else if (force_v1) {
+        const auto wire_sel = audio_manager::wire_pcm_format((audio_manager::encoding_t)g_set.encoding);
+        const int eff_frame_x10 = pcm_v2::fit_frame_ms_x10(wire_sel.bits, wire_sel.is_float, 2,
+                                                           g_set.frame_ms_x10, 48000);
+        const int eff_samples = 48000 * eff_frame_x10 / 10000;
+        const int eff_bytes = eff_samples * 2 * (wire_sel.is_float ? 4 : wire_sel.bits / 8);
+        ImGui::TextWrapped(T("启动后 PCM v1：裸 PCM 分片（无帧头/抖动缓冲/PLC）；%s / %.1f ms 块 / %d B。",
+                             "After start, PCM v1: raw PCM datagrams (no header/jitter buffer/PLC); %s / %.1f ms chunks / %d B."),
+                           bits_text(wire_sel).c_str(), eff_frame_x10 / 10.0, eff_bytes);
+    } else if (opus_active) {
+        ImGui::TextWrapped(T("启动后 Opus：固定 10 ms 帧 / 约 160 kbps（立体声），新版手机已内置 Opus 解码/编码；"
+                             "旧版手机不支持时 PC 自动回退 PCM v2。位深对 Opus 不适用（始终 16-bit PCM 输入）。",
+                             "After start, Opus: fixed 10 ms frames / ~160 kbps stereo; current phones bundle "
+                             "Opus decode/encode and older phones make the PC fall back to PCM v2. Bit depth "
+                             "does not apply to Opus (always 16-bit PCM input)."));
+    } else {
+        const auto wire_sel = audio_manager::wire_pcm_format((audio_manager::encoding_t)g_set.encoding);
+        const int eff_frame_x10 = pcm_v2::fit_frame_ms_x10(wire_sel.bits, wire_sel.is_float, 2,
+                                                           g_set.frame_ms_x10, 48000);
+        const int eff_samples = 48000 * eff_frame_x10 / 10000;
+        const int eff_bytes = eff_samples * 2 * (wire_sel.is_float ? 4 : wire_sel.bits / 8);
+        ImGui::TextWrapped(T("启动后 PCM v2：%s / 实际帧长 %.1f ms（%d 采样）/ %d B 载荷，约 %.0f 包/秒。",
+                             "After start, PCM v2: %s / effective frame %.1f ms (%d samples) / %d B payload, ~%.0f packets/s."),
+                           bits_text(wire_sel).c_str(), eff_frame_x10 / 10.0, eff_samples, eff_bytes,
+                           10000.0 / eff_frame_x10);
+    }
+    ImGui::PopStyleColor();
+
+    // Show what the capture thread actually negotiated: native device format -> fixed send format.
     if (g_audio) {
         const std::string notice = g_audio->get_format_notice();
         if (!notice.empty()) {
+            ImGui::Dummy(ImVec2(0, 4 * g_scale));
             ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
             ImGui::TextWrapped("%s", notice.c_str());
             ImGui::PopStyleColor();
         }
     }
-    // 8-bit noise is the encoding's own quantization noise, not a link fault. Measured
-    // (1 kHz sine, 48 kHz stereo): 8-bit uses only 22-86 distinct levels, SNR ≈ 26-34 dB;
-    // 16-bit uses 4355-12268 levels, SNR ≈ 79 dB — the ~48 dB gap = 6 dB/bit. Silence byte is
-    // 0x80, DC offset ≈ 0, no >50 ms packet gaps, so sign/alignment/segmentation are all correct.
-    // It stands out between songs because loud sections mask the noise floor.
-    if (g_set.encoding == 3) {
-        ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
-        ImGui::TextWrapped("%s", T(
-            "8-bit 是 256 级、约 48 dB 动态范围：安静的段落和换歌间隙会听到沙沙的底噪，"
-            "这是编码本身的限制，不是传输故障。只要听音乐就请用 16-bit 或更高。",
-            "8-bit is 256 levels / ~48 dB of dynamic range: quiet passages and the gaps between "
-            "tracks will hiss. That is the encoding, not a transport fault. Use 16-bit or higher "
-            "for music."));
-        ImGui::PopStyleColor();
+    if (g_net) {
+        const std::string codec_notice = g_net->get_codec_notice();
+        if (!codec_notice.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+            ImGui::TextWrapped("%s", codec_notice.c_str());
+            ImGui::PopStyleColor();
+        }
     }
     card_end();
 
@@ -1478,14 +1631,23 @@ static void page_link()
     ImGui::AlignTextToFramePadding();
     muted(T("手机端填：", "On the phone:"));
     ImGui::SameLine(0, sc(8));
-    ImGui::Text("%s:%d", addr.empty() ? T("电脑的局域网 IP", "PC LAN IP") : addr.c_str(), g_set.port);
+    ImGui::Text("%s:%d", addr.empty() ? T("电脑的局域网 IP", "PC LAN IP") : addr.c_str(), display_port());
     ImGui::SameLine(0, sc(12));
     // A normal Button, not SmallButton: SmallButton drops FramePadding.y to 0, which made this the
     // only ~20 px control on a page otherwise built from 32 px ones, and it did not line up with
     // the address text next to it.
     if (ImGui::Button(T("复制##addr", "Copy##addr"), ImVec2(button_width(T("复制", "Copy")), sc(28)))) {
-        std::string s = addr + ":" + std::to_string(g_set.port);
+        std::string s = addr + ":" + std::to_string(display_port());
         ImGui::SetClipboardText(s.c_str());
+    }
+    if (is_running()) {
+        ImGui::Dummy(ImVec2(0, 4));
+        ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+        ImGui::TextWrapped(T("服务正在运行，当前实际监听 %s:%d；在这里修改地址/端口后需「停止」再「启动」才生效，手机端请继续用上面显示的当前地址。",
+                             "The server is running and listening on %s:%d. Address/port changes here "
+                             "apply only after Stop then Start; keep using the current address above on the phone."),
+                           dial_address().c_str(), display_port());
+        ImGui::PopStyleColor();
     }
     card_end();
 
@@ -1497,20 +1659,21 @@ static void page_link()
                      "Wi-Fi: same router, easiest, 50\u2013150 ms latency."));
     bullet_wrapped(T("USB 网络共享：手机开“USB 共享网络”，电脑多一个网卡，最稳。",
                      "USB tethering: enable it on the phone, the PC gets another adapter, most stable."));
-    // Downlink audio has UDP only: the phone sends audio packets to the PC's main port and the
-    // PC pushes captured audio back through the same UDP socket. adb reverse forwards tcp: only,
-    // not this UDP channel, so "PC → phone" playback is impossible under adb reverse. Uplink
-    // (phone → PC) uses TCP, which is why only Send works there.
-    bullet_wrapped(T("adb reverse：USB 调试转发。只支持「接收」方向（手机 → 电脑），"
-                     "电脑 → 手机的播放用不了，因为下行没有 TCP 通道。",
-                     "adb reverse: USB debugging forwards TCP only. The phone \u2192 PC direction "
-                     "works; PC \u2192 phone playback does not, because the downlink has no TCP path."));
+    bullet_wrapped(T("adb reverse：USB 调试转发，电脑→手机播放与手机→电脑发送都走 TCP。"
+                     "三端口都转发即可双向：adb reverse tcp:42730 tcp:42730、"
+                     "adb reverse tcp:42731 tcp:42731、adb reverse tcp:42732 tcp:42732。"
+                     "旧版电脑不支持 42731 下行时只能手机→电脑。",
+                     "adb reverse: USB debugging forwards TCP, and now carries both directions "
+                     "(PC \u2192 phone playback and phone \u2192 PC send). Forward all three ports: "
+                     "adb reverse tcp:42730 tcp:42730, adb reverse tcp:42731 tcp:42731, "
+                     "adb reverse tcp:42732 tcp:42732. An older PC without 42731 supports only "
+                     "phone \u2192 PC."));
     ImGui::Dummy(ImVec2(0, 4));
     muted(T("播放走系统混音器，延迟最大；注入还要再多 30–60 ms。想快就开手机设置的「低延迟模式」，"
-            "并把「预缓冲」留在 0。不支持蓝牙传输。",
+            "「抖动缓冲」保持默认 15 ms。不支持蓝牙传输。",
             "Playback goes through the system mixer, which is the biggest delay; injection adds "
             "another 30\u201360 ms. For the best latency turn on low-latency mode on the phone and "
-            "leave the pre-buffer at 0. Bluetooth is not a supported transport."));
+            "keep the jitter buffer at its default 15 ms. Bluetooth is not a supported transport."));
     card_end();
 }
 
@@ -1523,10 +1686,11 @@ static void page_link()
  */
 static bool uplink_echo_risk(const std::string& device)
 {
-    if (!g_audio || g_set.source_kind != 0) {
+    const int source_kind = g_active.valid ? g_active.source_kind : g_set.source_kind;
+    if (!g_audio || source_kind != 0) {
         return false;   // capture is a recording endpoint, so it cannot overlap a render one
     }
-    std::string capture_id = g_set.endpoint_id;
+    std::string capture_id = g_active.valid ? g_active.endpoint_id : g_set.endpoint_id;
     if (capture_id.empty() || capture_id == "default") {
         capture_id = g_audio->get_default_endpoint();
     }
@@ -1546,9 +1710,10 @@ static std::string uplink_alternative_device()
     if (!g_audio) {
         return {};
     }
-    std::string capture_id = g_set.endpoint_id.empty() || g_set.endpoint_id == "default"
+    const std::string selected_id = (g_active.valid ? g_active.endpoint_id : g_set.endpoint_id);
+    std::string capture_id = selected_id.empty() || selected_id == "default"
                                  ? g_audio->get_default_endpoint()
-                                 : g_set.endpoint_id;
+                                 : selected_id;
     for (auto& [id, name] : g_audio->get_endpoint_list()) {
         if (id != capture_id) {
             return id;
@@ -1574,26 +1739,47 @@ static std::string uplink_device_display(const std::string& device)
  * One device dropdown, used by both lanes. Each lane picks its own device; there is no
  * "same as the other lane" entry any more — two independent rows is the whole point.
  */
-static void uplink_device_combo(const char* id, std::string* device)
+static bool uplink_device_combo(const char* id, std::string* device)
 {
+    bool changed = false;
     // Fill the row: the old -sc(124) reserved space for a button this row does not have, leaving a
     // 137-unit hole on the right of every device dropdown.
     ImGui::SetNextItemWidth(-FLT_MIN);
     if (ImGui::BeginCombo(id, uplink_device_display(*device).c_str())) {
         if (ImGui::Selectable(T("\u2605 系统默认播放设备", "\u2605 System default output"),
                               *device == "default")) {
-            *device = "default";
+            if (*device != "default") {
+                *device = "default";
+                changed = true;
+            }
         }
         for (auto& [ep_id, name] : g_uplink_endpoints) {
             // Device name only. Guessing "direct playback / use as an app microphone" from the
             // friendly name tagged every entry on a machine with VoiceMeeter.
             std::string label = name.empty() ? ep_id : name;
             if (ImGui::Selectable(label.c_str(), ep_id == *device)) {
-                *device = ep_id;
+                if (*device != ep_id) {
+                    *device = ep_id;
+                    changed = true;
+                }
             }
         }
         ImGui::EndCombo();
     }
+    return changed;
+}
+
+/** Pushes an uplink target change to the running server (next uplink lane picks it up) and persists it. */
+static void apply_uplink_device(uint8_t source, const std::string& device)
+{
+    if (g_net) {
+        if (source == 1) {
+            g_net->set_uplink_playback_device(device);
+        } else {
+            g_net->set_uplink_device(device);
+        }
+    }
+    save_config();
 }
 
 /**
@@ -1602,7 +1788,7 @@ static void uplink_device_combo(const char* id, std::string* device)
  * Why: capture is a loopback of some playback device; if phone audio is played back to that same
  * device, the PC's own voice gets captured again — an audible echo.
  */
-static void uplink_echo_warning(const char* id_suffix, std::string* device)
+static void uplink_echo_warning(const char* id_suffix, std::string* device, uint8_t source)
 {
     if (!uplink_echo_risk(*device)) {
         return;
@@ -1617,6 +1803,7 @@ static void uplink_echo_warning(const char* id_suffix, std::string* device)
         auto alt = uplink_alternative_device();
         if (!alt.empty()) {
             *device = alt;
+            apply_uplink_device(source, alt);
         }
     }
     ImGui::PopID();
@@ -1640,7 +1827,11 @@ static void uplink_lane_controls(
     const float label_x = ImGui::GetCursorPosX();
     ImGui::TextUnformatted(label);
     ImGui::SameLine(label_x + label_w);
-    uplink_device_combo(combo_id, device);
+    if (uplink_device_combo(combo_id, device)) {
+        // Applies to the next uplink lane that starts. Existing lanes keep the renderer they were
+        // opened with, so the phone re-opens Send to move an already-running lane.
+        apply_uplink_device(source, *device);
+    }
 
     ImGui::Dummy(ImVec2(0, 4 * g_scale));
     ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
@@ -1689,7 +1880,7 @@ static void page_receive()
     uplink_lane_controls(T("麦克风", "Microphone"), label_w, "##uplink_dev_mic", 0, &g_set.uplink_device,
                          &g_set.uplink_mic_volume, &g_set.uplink_mic_gain,
                          "##uplink_vol_mic", "##uplink_gain_mic");
-    uplink_echo_warning("##echo_mic", &g_set.uplink_device);
+    uplink_echo_warning("##echo_mic", &g_set.uplink_device, 0);
 
     ImGui::Dummy(ImVec2(0, 6 * g_scale));
     ImGui::Separator();
@@ -1699,12 +1890,15 @@ static void page_receive()
                          &g_set.uplink_playback_device,
                          &g_set.uplink_out_volume, &g_set.uplink_out_gain,
                          "##uplink_vol_out", "##uplink_gain_out");
-    uplink_echo_warning("##echo_out", &g_set.uplink_playback_device);
+    uplink_echo_warning("##echo_out", &g_set.uplink_playback_device, 1);
 
     ImGui::Dummy(ImVec2(0, 4));
     if (ImGui::Button(T("刷新设备列表", "Refresh devices"), ImVec2(sc(150), 0))) {
         load_uplink_endpoints();
     }
+    muted(T("设备选择在手机端下一次开始发送时生效（已开始的发送在手机上重开一次「发送」即可）；音量/增益立即作用于正在发送的声音。",
+            "A device change applies the next time the phone starts sending (toggle Send off/on on "
+            "the phone to move an already-running lane); volume/gain apply immediately."));
     muted(T("两路各选自己的设备，也可以选同一个。想让它当麦克风用：选虚拟声卡（如 VoiceMeeter Input / "
             "CABLE Input），再到微信、Discord 里把麦克风选成对应的 Output 设备。",
             "Each lane picks its own device, or the same one. To use it as a microphone, pick a "
@@ -1735,23 +1929,28 @@ static void page_receive()
     // ---- transport note: this is where the TCP fallback has to be explained
     card_begin("##uplink_lanes");
     card_title(T("接收怎么走", "How the receive path travels"));
-    const int uplink_port = g_set.port + 2;
+    const int uplink_port = display_port() + 2;
     char line[256];
     snprintf(line, sizeof(line),
              T("Wi-Fi / USB 共享：UDP 端口 %d（主端口 + 2）。",
                "Wi-Fi / USB tethering: UDP port %d (base port + 2)."),
              uplink_port);
     bullet_wrapped(line);
-    bullet_wrapped(T("adb reverse：改用 TCP 转发，只覆盖「接收」方向。",
-                     "adb reverse: forwarded over TCP; covers the receive direction only."));
+    bullet_wrapped(T("adb reverse：改用 TCP 转发；电脑→手机（端口 +1）与手机→电脑（端口 +2）都可用。",
+                     "adb reverse: forwarded over TCP; both PC \u2192 phone (port +1) and phone \u2192 PC "
+                     "(port +2) work."));
     ImGui::Dummy(ImVec2(0, 4));
-    muted(T("走 adb reverse 时要在电脑上多开一条转发：adb reverse tcp:%d tcp:%d。"
-            "注意：下行（电脑 → 手机）没有 TCP 通道，所以这条链路只能用于手机往电脑送声音。",
-            "Over adb reverse, add one more forward on the PC: adb reverse tcp:%d tcp:%d. "
-            "Note the downlink (PC \u2192 phone) has no TCP path, so this link only carries the "
-            "phone's audio into the PC."));
     ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
-    ImGui::Text("adb reverse tcp:%d tcp:%d", uplink_port, uplink_port);
+    ImGui::TextWrapped(T("走 adb reverse 时在电脑上执行三条转发：adb reverse tcp:%d tcp:%d、tcp:%d tcp:%d、tcp:%d tcp:%d。"
+                         "三条都转才能双向；旧版电脑不支持 +1 下行时只能手机往电脑送。",
+                         "Over adb reverse run three forwards on the PC: adb reverse tcp:%d tcp:%d, "
+                         "tcp:%d tcp:%d, tcp:%d tcp:%d. All three are needed for both directions; an "
+                         "older PC without +1 downlink only carries phone audio into the PC."),
+                      display_port(), display_port(), display_port() + 1, display_port() + 1, display_port() + 2, display_port() + 2);
+    ImGui::PopStyleColor();
+    ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+    ImGui::Text("adb reverse tcp:%d tcp:%d  /  tcp:%d tcp:%d  /  tcp:%d tcp:%d",
+                display_port(), display_port(), display_port() + 1, display_port() + 1, display_port() + 2, display_port() + 2);
     ImGui::PopStyleColor();
     card_end();
 }
@@ -1763,13 +1962,18 @@ static void page_settings()
 
     card_begin("##general");
     card_title(T("启动与日志", "Start-up and log"));
-    checkbox(T("打开程序后自动开始", "Start automatically when the app opens"), &g_set.auto_start);
+    if (checkbox(T("打开程序后自动开始", "Start automatically when the app opens"), &g_set.auto_start)) {
+        save_config();
+    }
     muted(T("只影响本次启动后的行为，不会写入开机启动项。",
             "Only affects this launch; nothing is added to Windows start-up."));
     ImGui::Dummy(ImVec2(0, 6 * g_scale));
     // The stream is meant to run for hours, so the X button parks the app in the tray instead of
     // ending it. Some people want X to quit for real, hence the switch.
-    checkbox(T("关闭窗口时最小化到托盘", "Minimise to the tray instead of quitting"), &g_set.close_to_tray);
+    if (checkbox(T("关闭窗口时最小化到托盘", "Minimise to the tray instead of quitting"), &g_set.close_to_tray)) {
+        g_minimize_to_tray = g_set.close_to_tray;
+        save_config();
+    }
     g_minimize_to_tray = g_set.close_to_tray;
     muted(T("关闭后程序仍在后台推流，可从托盘图标重新打开或退出；关掉这个选项则关闭窗口即退出。",
             "With this on, closing keeps the stream running in the background \u2014 reopen or quit from "
@@ -1787,11 +1991,14 @@ static void page_settings()
     const char* lv_items[] = { T("trace（最详细）", "trace (most detailed)"), "debug", "info", "warn", "error" };
     if (ImGui::Combo("##lv", &g_set.log_level, lv_items, 5)) {
         log_level_apply();
+        save_config();
     }
     ImGui::SameLine(col_x + colw + col_gap);
     ImGui::SetNextItemWidth(colw);
     const char* lang_items[] = { "简体中文", "English" };
-    ImGui::Combo("##lang", &g_set.lang, lang_items, 2);
+    if (ImGui::Combo("##lang", &g_set.lang, lang_items, 2)) {
+        save_config();
+    }
     ImGui::Dummy(ImVec2(0, 12 * g_scale));
     if (ImGui::Button(T("打开日志文件夹", "Open log folder"), sz(190, 34))) {
         std::wstring p = log_path();

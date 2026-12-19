@@ -11,6 +11,8 @@
     <string name="default_loudness_enhancer" translatable="false">0</string>
     <!-- Jitter/pre-buffer. 0 keeps the core path untouched; the user can raise it. -->
     <string name="default_prebuffer_ms" translatable="false">0</string>
+    <!-- v2 jitter buffer target; the adaptive buffer may raise it on a noisy Wi-Fi link. -->
+    <string name="default_jitter_ms" translatable="false">15</string>
 
     <!-- App Settings Defaults -->
     <bool name="default_auto_reconnect" translatable="false">true</bool>

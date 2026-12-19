@@ -30,7 +30,11 @@
 #include <asio/use_awaitable.hpp>
 
 #include "audio_manager.hpp"
+#include "pcm_v2.hpp"
 #include "render_manager.hpp"
+#include "uplink_jitter.hpp"
+
+class opus_decoder;
 
 class network_manager : public std::enable_shared_from_this<network_manager>
 {
@@ -60,6 +64,20 @@ class network_manager : public std::enable_shared_from_this<network_manager>
          * behavior, or they go silent after a PC upgrade. See the compat fallback in fill_udp_peer.
          */
         bool saw_play_cmd = false;
+
+        // ---- v2 handshake / downlink state
+        int proto_version = 1;
+        int codec = 0; // 0 = PCM, 1 = Opus (final negotiated codec for this peer)
+        int frame_ms_x10 = 75;
+        bool need_reset_flag = false;
+        /** Bumped every time a new TCP downlink socket is attached; stale drains compare it. */
+        uint64_t downlink_gen = 0;
+        bool downlink_tcp = false;
+        std::shared_ptr<tcp_socket> downlink_sock;
+        std::deque<std::shared_ptr<std::vector<uint8_t>>> downlink_queue;
+        bool downlink_writing = false;
+        std::mutex downlink_mutex;
+        uint32_t stats[6]{};
     };
 
     using playing_peer_list_t = std::map<std::shared_ptr<tcp_socket>, std::shared_ptr<peer_info_t>>;
@@ -88,6 +106,12 @@ class network_manager : public std::enable_shared_from_this<network_manager>
         bool writing = false;
         /** Whether the connection is still valid. close_session sets false; drain exits on it. */
         bool open = true;
+        // ---- v2 negotiation state, guarded by `mutex` (copied into peer_info_t on registration).
+        int proto_version = 1;
+        int codec = 0;
+        int frame_ms_x10 = 75;
+        uint32_t peer_caps = 0;
+        uint32_t last_stats[6]{};
     };
     using write_state_list_t = std::map<std::shared_ptr<tcp_socket>, std::shared_ptr<write_state_t>>;
 
@@ -110,6 +134,16 @@ class network_manager : public std::enable_shared_from_this<network_manager>
         std::chrono::steady_clock::time_point last_tick;
         std::shared_ptr<render_manager> render;
         std::atomic<uint64_t> bytes{ 0 };
+        // ---- v2 uplink lane (jitter buffer + PLC live on the PC side)
+        int proto_version = 1;
+        int codec = 0;
+        int frame_ms_x10 = 100;
+        int sample_rate = 48000;
+        int frame_samples = 480;
+        std::shared_ptr<uplink_jitter> jitter;
+        std::shared_ptr<opus_decoder> opus_dec;
+        std::thread jitter_thread;
+        std::atomic<bool> jitter_running{ false };
     };
 
     using uplink_peer_list_t = std::map<int, std::shared_ptr<uplink_peer_t>>;
@@ -131,6 +165,10 @@ class network_manager : public std::enable_shared_from_this<network_manager>
          */
         cmd_play = 7,
         cmd_pause = 8,
+        // v2 (0.2.0), appended so v1 ordinals never change.
+        cmd_get_format_v2 = 9,
+        cmd_stats_report = 10,
+        cmd_client_caps = 11,
     };
 
 public:
@@ -222,8 +260,20 @@ public:
     std::vector<std::pair<int, std::string>> get_uplink_summary() const;
     int get_uplink_count() const { return _uplink_count.load(std::memory_order_relaxed); }
 
+    /**
+     * Protocol switch that takes effect on the next phone connection without restarting capture.
+     * 2 = PCM v2 (default), 1 = legacy raw PCM (v2-aware phones fall back via CMD_ERROR
+     * UNKNOWN_COMMAND). Codec / bit depth / frame length require stop+start because they change
+     * the capture-side framer.
+     */
+    void set_protocol_version(int proto_version);
+
 private:
     asio::awaitable<void> accept_tcp_loop(tcp_acceptor acceptor);
+    asio::awaitable<void> accept_downlink_tcp_loop(tcp_acceptor acceptor);
+    asio::awaitable<void> handle_downlink_tcp(std::shared_ptr<tcp_socket> sock);
+    asio::awaitable<void> watch_downlink_tcp(std::shared_ptr<tcp_socket> sock, std::shared_ptr<peer_info_t> info);
+    asio::awaitable<void> drain_downlink_tcp(std::shared_ptr<peer_info_t> info);
     asio::awaitable<void> read_loop(std::shared_ptr<tcp_socket> peer);
     asio::awaitable<void> heartbeat_loop(std::shared_ptr<tcp_socket> peer);
     asio::awaitable<void> accept_udp_loop();
@@ -238,6 +288,8 @@ private:
     void fill_udp_peer(int id, asio::ip::udp::endpoint udp_peer);
 
     asio::awaitable<void> send_error(std::shared_ptr<tcp_socket> peer, uint32_t reason);
+    /** Sets all handshake parameters at server start; called only by start_server. */
+    void set_negotiation(int proto_version, int codec, int frame_ms_x10);
     /**
      * Queue bytes on this peer's outbound queue and ensure exactly one drain coroutine is writing.
      *
@@ -247,14 +299,28 @@ private:
     bool enqueue_write(std::shared_ptr<tcp_socket> peer, std::vector<uint8_t> bytes);
     /** The single write coroutine: writes queued frames whole in order, then exits and resets writing when empty. */
     asio::awaitable<void> drain_writes(std::shared_ptr<tcp_socket> peer);
-    int add_uplink_peer(int channels, uint8_t source, asio::ip::udp::endpoint udp_peer);
+    int add_uplink_peer(int channels, uint8_t source, asio::ip::udp::endpoint udp_peer,
+                        int proto_version = 1, int flags = 0, int frame_ms_x10 = 100, int codec = 0);
+    void stop_uplink_thread(uplink_peer_t& info);
     std::shared_ptr<uplink_peer_t> find_uplink(int id);
     void remove_uplink(int id);
     void remove_uplink_by_peer(std::shared_ptr<tcp_socket>& peer);
     void feed_uplink(int id, const uint8_t* data, size_t bytes);
+    void send_v2_frame_to_peer(const std::shared_ptr<peer_info_t>& info, const std::shared_ptr<std::vector<uint8_t>>& frame);
+    void send_udp_chunks_to_peer(const std::shared_ptr<peer_info_t>& info, const std::shared_ptr<std::vector<uint8_t>>& pcm);
+    /** Updates `_drift_ppm` from a phone stats report (buffered level vs target). */
+    void update_drift_feedback(const uint32_t stats[6]);
 
 public:
     void broadcast_audio_data(const char* data, size_t count, int block_align);
+    /** v2 capture-side entry: one complete 14-byte-header frame + its PCM payload (for v1 / PCM fallback). */
+    void broadcast_v2_frame(const uint8_t* frame, size_t frame_len, const uint8_t* pcm, size_t pcm_len, uint8_t flags);
+    /** Non-empty when the connected phone lacked Opus and the PC fell back to PCM. */
+    std::string get_codec_notice() const;
+    uint32_t get_peer_stats(int which) const;
+    /** Drift correction in ppm requested by the phone's jitter-buffer feedback (0 = none). */
+    int get_recommended_drift_ppm() const { return _drift_ppm.load(std::memory_order_relaxed); }
+    bool get_drift_control_enabled() const { return _drift_control_enabled.load(std::memory_order_acquire); }
     
     std::shared_ptr<asio::io_context> _ioc;
 
@@ -293,6 +359,30 @@ private:
     std::vector<uint8_t> _scale_buf;
     std::atomic_int _uplink_count{ 0 };
     constexpr static auto _uplink_timeout = std::chrono::seconds(3);
+
+    // ---- v2 state
+    uint16_t _base_port = 42730;
+    // Read on the io thread at handshake time, written by the UI/start thread; atomics make a
+    // change made while the server is running apply to the next connection immediately.
+    std::atomic<int> _configured_proto_version{ 2 };
+    std::atomic<int> _configured_codec{ 0 };
+    std::atomic<int> _configured_frame_ms_x10{ 75 };
+    // PCM fallback assembler (Opus frame -> 7.5 ms PCM v2 frames for v2 peers that negotiated PCM).
+    // Only touched inside the io_context thread.
+    std::vector<uint8_t> _pcm_fallback_carry;
+    uint32_t _fb_seq = 0;
+    uint32_t _fb_ts = 0;
+    mutable std::mutex _notice_mutex;
+    std::string _codec_notice;
+    uint32_t _peer_stats_cache[6]{};
+    std::atomic_int _drift_ppm{ 0 };
+    /**
+     * Whether the running capture framer was configured for variable-rate drift compensation
+     * (started under v2). A server started in v1 mode and switched live to v2 keeps the non-VR
+     * framer, so its stats reports must not move _drift_ppm — that would repeatedly rebuild a
+     * fixed-rate resampler mid-stream and click. Restart is required to enable drift control.
+     */
+    std::atomic_bool _drift_control_enabled{ false };
 };
 
 #endif // !NETWORK_MANAGER_HPP

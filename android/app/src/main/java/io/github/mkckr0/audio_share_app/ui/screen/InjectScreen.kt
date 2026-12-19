@@ -422,7 +422,9 @@ fun InjectScreen() {
                             channelBusy = false
                         }
                     },
-                    enabled = !busy && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
+                    // An attached session is already active (WAITING is the normal idle state while
+                    // no audio is flowing); a second tap would only launch another instrumentation.
+                    enabled = !busy && !active && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(context.getString(if (busy) R.string.self_busy else R.string.action_enable))

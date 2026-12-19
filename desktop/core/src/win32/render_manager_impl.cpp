@@ -22,9 +22,12 @@
 #include <spdlog/spdlog.h>
 #include <wil/com.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -33,10 +36,11 @@
 #include <Mmdeviceapi.h>
 #include <Functiondiscoverykeys_devpkey.h>
 #include <Audioclient.h>
+#include <avrt.h>
+#include <soxr.h>
 
-// <windows.h> (pulled in by these headers) defines min/max as macros, which breaks every
-// std::min / std::max below. The GUI target sets NOMINMAX; the command-line target does not, so
-// the macro is cleared here rather than relying on the build flags.
+#pragma comment(lib, "avrt.lib")
+
 #ifdef min
 #undef min
 #endif
@@ -46,24 +50,16 @@
 
 namespace {
 
-/**
- * Builds a 48 kHz / 16-bit format for `channels`.
- *
- * Mono is requested as plain WAVE_FORMAT_PCM: a single channel has no ambiguity, so the engine
- * accepts it directly and no conversion is inserted. Stereo is requested as WAVE_FORMAT_EXTENSIBLE
- * with the standard L/R mask, because many endpoints reject plain PCM stereo in shared mode but
- * accept the same thing once the channel mask says what the two channels are.
- */
 struct wave_format_block {
     std::vector<uint8_t> bytes;
     WAVEFORMATEX* get() { return reinterpret_cast<WAVEFORMATEX*>(bytes.data()); }
 };
 
+/** 48 kHz / 16-bit / `channels` PCM block used only for the AUTOCONVERTPCM fallback path. */
 wave_format_block make_pcm(int sample_rate, int channels, int bits)
 {
     wave_format_block out;
     const uint16_t block_align = (uint16_t)(channels * bits / 8);
-
     if (channels == 2) {
         out.bytes.resize(sizeof(WAVEFORMATEXTENSIBLE));
         auto* ext = reinterpret_cast<WAVEFORMATEXTENSIBLE*>(out.bytes.data());
@@ -93,132 +89,144 @@ wave_format_block make_pcm(int sample_rate, int channels, int bits)
     return out;
 }
 
-/**
- * Copies `*src` into a self-owned byte block. The size must include the bytes after `cbSize`:
- * a WAVEFORMATEXTENSIBLE truncated to sizeof(WAVEFORMATEX) loses dwChannelMask and SubFormat, and
- * Initialize answers E_INVALIDARG for that.
- */
 void assign_format(std::vector<uint8_t>& dst, const WAVEFORMATEX* src)
 {
-    const size_t n = sizeof(WAVEFORMATEX) + src->cbSize;
-    dst.assign(reinterpret_cast<const uint8_t*>(src),
-               reinterpret_cast<const uint8_t*>(src) + n);
+    const size_t n = sizeof(WAVEFORMATEX) + (src->wFormatTag == WAVE_FORMAT_EXTENSIBLE && src->cbSize >= 22
+                                                  ? sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)
+                                                  : src->cbSize);
+    dst.assign(reinterpret_cast<const uint8_t*>(src), reinterpret_cast<const uint8_t*>(src) + n);
 }
+
+struct MmcssGuard {
+    HANDLE handle = nullptr;
+    MmcssGuard(const wchar_t* name, DWORD* task)
+    {
+        handle = AvSetMmThreadCharacteristicsW(name, task);
+        if (!handle) {
+            spdlog::warn("render: AvSetMmThreadCharacteristicsW failed: {}", GetLastError());
+        }
+    }
+    ~MmcssGuard()
+    {
+        if (handle) {
+            AvRevertMmThreadCharacteristics(handle);
+        }
+    }
+};
 
 class render_manager_impl : public render_manager {
 public:
     render_manager_impl() = default;
-
     ~render_manager_impl() override { close(); }
 
     bool open(const config& cfg) override
     {
         close();
 
-        std::lock_guard<std::mutex> lock(_api_mutex);
-        _error.clear();
-
         if (cfg.channels != 1 && cfg.channels != 2) {
-            _error = "unsupported channel count";
+            set_error("unsupported channel count");
             return false;
         }
         _src_channels = cfg.channels;
         _src_rate = cfg.sample_rate > 0 ? cfg.sample_rate : 48000;
-        _src_bytes_per_sample = 2;   // the uplink protocol is always 16-bit
-        _src_block_align = (WORD)(_src_channels * _src_bytes_per_sample);
+        _src_block_align = (WORD)(_src_channels * 2); // uplink source is always 16-bit
+        _device_id = cfg.device_id;
+        _error.clear();
+        _running.store(true);
 
-        if (!init_com()) {
+        auto ready = std::make_shared<std::promise<bool>>();
+        auto fut = ready->get_future();
+        _thread = std::thread([this, ready] {
+            bool ok = false;
+            try {
+                ok = thread_main(ready);
+            } catch (const std::exception& e) {
+                set_error(std::string("render thread failed: ") + e.what());
+                ok = false;
+            } catch (...) {
+                set_error("render thread failed");
+                ok = false;
+            }
+            if (!ok) {
+                _running.store(false);
+            }
+            // thread_main signals true as soon as the stream is open (before entering the loop);
+            // this second set is for the failure/early-exit path. A duplicate signal is harmless.
+            try {
+                ready->set_value(ok);
+            } catch (const std::future_error&) {
+            }
+        });
+
+        const bool ok = fut.get();
+        if (!ok) {
+            _running.store(false);
+            if (_thread.joinable()) {
+                _thread.join();
+            }
             return false;
         }
-
-        if (!activate_device(cfg.device_id)) {
-            return false;
-        }
-
-        if (!negotiate_format()) {
-            return false;
-        }
-
-        if (!start_stream()) {
-            return false;
-        }
-
-        _running = true;
-        _thread = std::thread([this] { render_loop(); });
-        spdlog::info("render opened: dev {} Hz / {} ch, src {} Hz / {} ch",
-                     _dev_rate, _dev_channels, _src_rate, _src_channels);
+        spdlog::info("render opened: dev {} Hz / {} ch / {} bit ({}), src {} Hz / {} ch, ring {} ms",
+                     _dev_rate, _dev_channels, _dev_bits, _dev_is_float ? "float" : "pcm",
+                     _src_rate, _src_channels, _ring_ms);
         return true;
     }
 
     void close() override
     {
-        _running = false;
+        _running.store(false);
+        // The render loop waits on the WASAPI event with a 50 ms timeout, so join returns quickly
+        // even when the client does not fire. The thread releases every COM/WASAPI object itself
+        // before CoUninitialize; this thread never touches them.
         if (_thread.joinable()) {
             _thread.join();
         }
-
-        std::lock_guard<std::mutex> lock(_api_mutex);
-        if (_client) {
-            _client->Stop();
-        }
+        _event = nullptr;
         _render_client.reset();
         _client.reset();
         _device.reset();
         _enumerator.reset();
-        _ring.clear();
-        _ring_size = 0;
-        _ring_head = 0;
-        _opened = false;
-
-        if (_com_initialized) {
-            CoUninitialize();
-            _com_initialized = false;
-        }
+        _soxr_handle = nullptr;
+        _soxr_pending.clear();
+        _soxr_pending_off = 0;
+        _opened.store(false);
     }
 
     bool is_open() const override { return _opened.load(); }
 
     void write(const uint8_t* data, size_t bytes) override
     {
-        if (!data || bytes == 0 || !_running) {
+        if (!data || bytes == 0 || !_running.load()) {
             return;
         }
-        // The ring holds the SOURCE layout; the conversion happens on the way out in take_locked().
-        // Using the device block align here would silently halve the data whenever the device wants
-        // stereo and the phone sends mono.
         const size_t block = (size_t)_src_block_align;
         if (block == 0) {
             return;
         }
-        // Whole frames only: a half frame would shift every following sample.
         bytes -= bytes % block;
         if (bytes == 0) {
             return;
         }
 
         std::lock_guard<std::mutex> lock(_ring_mutex);
-
-        // A single chunk can never be longer than the ring; keep the newest part.
-        if (bytes > _ring.capacity()) {
-            const size_t skip = bytes - _ring.capacity();
+        if (_ring.empty()) {
+            return;
+        }
+        const size_t cap = _ring.capacity();
+        if (bytes > cap) {
+            const size_t skip = bytes - cap;
             const size_t aligned = skip - (skip % block);
             data += aligned;
             bytes -= aligned;
         }
-
-        // Make room by discarding the oldest audio. The alternative — letting the ring grow —
-        // converts a slow device into ever-increasing latency.
-        if (_ring_size + bytes > _ring.capacity()) {
-            size_t overflow = _ring_size + bytes - _ring.capacity();
+        if (_ring_size + bytes > cap) {
+            size_t overflow = _ring_size + bytes - cap;
             overflow += (block - overflow % block) % block;
-            _ring_head = (_ring_head + overflow) % _ring.capacity();
+            _ring_head = (_ring_head + overflow) % cap;
             _ring_size -= overflow;
             _dropped_bytes += overflow;
         }
-
-        // Write with wrap-around.
-        const size_t cap = _ring.capacity();
-        size_t tail = (_ring_head + _ring_size) % cap;
+        const size_t tail = (_ring_head + _ring_size) % cap;
         const size_t first = std::min(bytes, cap - tail);
         std::memcpy(_ring.data() + tail, data, first);
         if (bytes > first) {
@@ -239,7 +247,6 @@ public:
     int buffered_ms() const override
     {
         std::lock_guard<std::mutex> lock(_ring_mutex);
-        // The ring stores source-layout frames, so the frame size comes from the source rate.
         if (_src_block_align == 0 || _src_rate == 0) {
             return 0;
         }
@@ -250,18 +257,13 @@ public:
 private:
     bool init_com()
     {
-        if (_com_initialized) {
-            return true;
-        }
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (SUCCEEDED(hr)) {
             _com_initialized = true;
             return true;
         }
         if (hr == RPC_E_CHANGED_MODE) {
-            // Already initialised on this thread in another apartment by the host app. The
-            // interfaces we hand to the render thread are MTA-friendly, so this is workable.
-            return true;
+            return true; // already initialized in another apartment on this thread
         }
         set_error("COM could not be initialised");
         return false;
@@ -275,7 +277,6 @@ private:
             set_error("the audio device enumerator could not be created");
             return false;
         }
-
         if (device_id.empty() || device_id == "default") {
             hr = _enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &_device);
             if (FAILED(hr) || !_device) {
@@ -289,7 +290,6 @@ private:
                 return false;
             }
         }
-
         hr = _device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&_client);
         if (FAILED(hr) || !_client) {
             set_error("the playback device could not be opened");
@@ -298,80 +298,104 @@ private:
         return true;
     }
 
-    /**
-     * Three tiers, cheapest first:
-     *   1. the device takes 48 kHz / 16-bit / <src channels> natively   -> zero conversion
-     *   2. it takes the other channel count natively                    -> we duplicate/downmix
-     *   3. neither: initialise with AUTOCONVERTPCM and let the engine do it
-     *
-     * Shared mode does not convert by itself — Initialize returns AUDCLNT_E_UNSUPPORTED_FORMAT for
-     * anything the engine will not take as-is — so tier 3 has to ask explicitly.
-     */
-    bool negotiate_format()
+    bool parse_format(const WAVEFORMATEX* wfx)
     {
-        HRESULT hr = S_OK;
-
-        // 1 + 2: 48 kHz / 16-bit, first with the source channel count, then the other one.
-        const int order[2] = { _src_channels, _src_channels == 1 ? 2 : 1 };
-        for (int ch : order) {
-            wave_format_block fmt = make_pcm(_src_rate, ch, 16);
-            WAVEFORMATEX* closest = nullptr;
-            hr = _client->IsFormatSupported(AUDCLNT_SHAREMODE_SHARED, fmt.get(), &closest);
-            if (closest) {
-                CoTaskMemFree(closest);
-            }
-            if (hr == S_OK) {
-                assign_format(_format, fmt.get());
-                _dev_rate = _src_rate;
-                _dev_channels = ch;
-                _dev_bits = 16;
-                _stream_flags = 0;
-                spdlog::info("render format native: {} Hz / {} ch / 16 bit", _dev_rate, _dev_channels);
-                return true;
-            }
+        if (!wfx || wfx->nChannels < 1 || wfx->nSamplesPerSec == 0 || wfx->nBlockAlign == 0) {
+            return false;
         }
-
-        // 3: hand the engine our format and let it convert to whatever the device actually wants.
-        wave_format_block fmt = make_pcm(_src_rate, _src_channels, 16);
-        assign_format(_format, fmt.get());
-        _dev_rate = _src_rate;
-        _dev_channels = _src_channels;
-        _dev_bits = 16;
-        // SRC_DEFAULT_QUALITY only does anything together with AUTOCONVERTPCM, and without it the
-        // engine picks its cheapest resampler — audible on a 44.1 kHz device fed with 48 kHz. The
-        // cost is CPU on the audio engine, not a quality trade-off.
-        _stream_flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        spdlog::info("render format via AUTOCONVERTPCM: {} Hz / {} ch / 16 bit", _dev_rate, _dev_channels);
+        _format.assign(reinterpret_cast<const uint8_t*>(wfx),
+                       reinterpret_cast<const uint8_t*>(wfx) + sizeof(WAVEFORMATEX) + wfx->cbSize);
+        _dev_rate = (int)wfx->nSamplesPerSec;
+        _dev_channels = (int)wfx->nChannels;
+        _dev_bits = (int)wfx->wBitsPerSample;
+        _dev_block_align = wfx->nBlockAlign;
+        _dev_is_float = wfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT;
+        if (wfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wfx->cbSize >= 22) {
+            const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wfx);
+            _dev_is_float = ext->SubFormat.Data1 == 3;
+        }
         return true;
     }
 
-    bool start_stream()
+    /**
+     * The writer (write_device_sample / the direct-copy path) only understands 32-bit float and
+     * 16-bit PCM at a tightly packed stride. Anything else (packed 24-bit, 32-bit int, 64-bit
+     * float, padded frames) must use the engine-converted fallback: writing int16 into a wider
+     * frame produces loud noise.
+     */
+    bool native_format_supported() const
     {
-        auto* wfx = reinterpret_cast<WAVEFORMATEX*>(_format.data());
-        _dev_block_align = wfx->nBlockAlign;
-        if (_dev_block_align == 0) {
+        if (_dev_channels < 1 || _dev_rate <= 0) {
+            return false;
+        }
+        if (_dev_is_float) {
+            return _dev_bits == 32 && _dev_block_align == (WORD)(_dev_channels * 4);
+        }
+        return _dev_bits == 16 && _dev_block_align == (WORD)(_dev_channels * 2);
+    }
+
+    bool start_stream_native()
+    {
+        wil::unique_cotaskmem_ptr<WAVEFORMATEX> mix;
+        HRESULT hr = _client->GetMixFormat(wil::out_param(mix));
+        if (FAILED(hr) || !mix) {
+            set_error("the playback device did not report a usable format");
+            return false;
+        }
+        if (!parse_format(mix.get())) {
             set_error("the playback device reported an unusable format");
             return false;
         }
 
         REFERENCE_TIME default_period = 0;
         REFERENCE_TIME min_period = 0;
-        HRESULT hr = _client->GetDevicePeriod(&default_period, &min_period);
+        hr = _client->GetDevicePeriod(&default_period, &min_period);
         if (FAILED(hr)) {
             set_error(str_win_err(HRESULT_CODE(hr)));
             return false;
         }
+        const REFERENCE_TIME duration = min_period > 0 ? min_period * 4 : 0;
 
-        // Four device periods: enough slack for a late poll, far below the one-second allocation
-        // that used to be requested (a second of audio is latency, not headroom).
-        const REFERENCE_TIME duration = min_period * 4;
-        hr = _client->Initialize(AUDCLNT_SHAREMODE_SHARED, (DWORD)_stream_flags, duration, 0, wfx, nullptr);
-        if (FAILED(hr)) {
-            set_error(hr == AUDCLNT_E_DEVICE_IN_USE
-                          ? "the playback device is in use by another application"
-                          : str_win_err(HRESULT_CODE(hr)));
-            spdlog::error("render Initialize failed hr={}", hr);
-            return false;
+        // The render writer only understands 32-bit float and 16-bit PCM at a tightly packed
+        // stride; any other mix format (packed 24-bit, 32-bit int, ...) goes to the engine-converted
+        // fallback instead of being written as int16 into a wider frame.
+        bool native_ok = native_format_supported();
+        if (!native_ok) {
+            spdlog::warn("render native mix format unsupported: {} Hz / {} ch / {} bit / block align {} -> AUTOCONVERTPCM",
+                         mix->nSamplesPerSec, mix->nChannels, mix->wBitsPerSample, mix->nBlockAlign);
+        }
+
+        // Native mix format + event callback: zero engine conversion, lowest latency.
+        if (native_ok) {
+            hr = _client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                     AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST,
+                                     duration, 0, mix.get(), nullptr);
+            if (FAILED(hr)) {
+                spdlog::warn("render native Initialize failed hr={}; falling back to AUTOCONVERTPCM", hr);
+                native_ok = false;
+            }
+        }
+        if (!native_ok) {
+            // Fall back to AUTOCONVERTPCM with our own 48 kHz / 16-bit source layout (the engine
+            // then converts to whatever the device wants).
+            wave_format_block fallback = make_pcm(_src_rate, _src_channels, 16);
+            hr = _client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                     AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                         AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | AUDCLNT_STREAMFLAGS_NOPERSIST,
+                                     duration, 0, fallback.get(), nullptr);
+            if (FAILED(hr)) {
+                set_error(hr == AUDCLNT_E_DEVICE_IN_USE
+                              ? "the playback device is in use by another application"
+                              : str_win_err(HRESULT_CODE(hr)));
+                spdlog::error("render Initialize failed hr={}", hr);
+                return false;
+            }
+            assign_format(_format, fallback.get());
+            _dev_rate = _src_rate;
+            _dev_channels = _src_channels;
+            _dev_bits = 16;
+            _dev_block_align = fallback.get()->nBlockAlign;
+            _dev_is_float = false;
         }
 
         hr = _client->GetBufferSize(&_dev_buffer_frames);
@@ -379,20 +403,29 @@ private:
             set_error(str_win_err(HRESULT_CODE(hr)));
             return false;
         }
-
         hr = _client->GetService(__uuidof(IAudioRenderClient), (void**)&_render_client);
         if (FAILED(hr) || !_render_client) {
             set_error(str_win_err(HRESULT_CODE(hr)));
             return false;
         }
 
-        // Ring: 250 ms of audio. Long enough to ride out a network hiccup, short enough that the
-        // buffer itself never becomes the dominant delay (the UI shows this number).
-        // Sized in SOURCE frames (that is what gets stored) and rounded to whole frames: `write()`
-        // discards partial frames, so a ring that is not a multiple of the frame size would leave
-        // permanently unusable tail bytes.
+        // Event handle: automatic-reset, created before Start; SetEventHandle must be after
+        // Initialize and before Start (documented WASAPI requirement).
+        _event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!_event) {
+            set_error("could not create the playback event");
+            return false;
+        }
+        hr = _client->SetEventHandle(_event);
+        if (FAILED(hr)) {
+            set_error(str_win_err(HRESULT_CODE(hr)));
+            return false;
+        }
+
+        _ring_ms = 120;
         const size_t frame_bytes = _src_block_align;
-        const size_t ring_bytes = ((size_t)_src_rate * frame_bytes / 4 / frame_bytes) * frame_bytes;
+        size_t ring_bytes = (size_t)_src_rate * _ring_ms / 1000 * frame_bytes;
+        ring_bytes = (ring_bytes / frame_bytes) * frame_bytes;
         _ring.assign(ring_bytes, 0);
         _ring_size = 0;
         _ring_head = 0;
@@ -402,64 +435,110 @@ private:
             set_error(str_win_err(HRESULT_CODE(hr)));
             return false;
         }
-
-        _opened = true;
         return true;
+    }
+
+    bool thread_main(const std::shared_ptr<std::promise<bool>>& ready)
+    {
+        if (!init_com()) {
+            return false;
+        }
+        struct ComGuard {
+            bool& flag;
+            ~ComGuard()
+            {
+                if (flag) {
+                    CoUninitialize();
+                }
+            }
+        } com_guard{ _com_initialized };
+
+        DWORD mmcss_task = 0;
+        MmcssGuard mmcss(L"Playback", &mmcss_task);
+
+        bool ok = activate_device(_device_id) && start_stream_native();
+        if (!ok) {
+            cleanup_thread_objects();
+            return false;
+        }
+        _opened.store(true);
+        // Signal the waiter as soon as the stream is open: open() must NOT wait for the loop to
+        // end (render_loop runs until close() flips _running, so set_value only after thread_main
+        // returns would deadlock open()).
+        ready->set_value(true);
+        render_loop();
+        cleanup_thread_objects();
+        return true;
+    }
+
+    void cleanup_thread_objects()
+    {
+        if (_client) {
+            _client->Stop();
+        }
+        _render_client.reset();
+        _client.reset();
+        _device.reset();
+        _enumerator.reset();
+        if (_event) {
+            CloseHandle(_event);
+            _event = nullptr;
+        }
+        if (_soxr_handle) {
+            soxr_delete(_soxr_handle);
+            _soxr_handle = nullptr;
+        }
+        _soxr_pending.clear();
+        _soxr_pending_off = 0;
+        _soxr_error_logged = false;
+        _opened.store(false);
     }
 
     void render_loop()
     {
-        const auto period = std::chrono::milliseconds(5);
-        const size_t block = (size_t)_dev_block_align;
-        std::vector<uint8_t> scratch;
-
-        while (_running) {
-            std::this_thread::sleep_for(period);
-            if (!_running) {
+        std::vector<float> in_f32;
+        std::vector<float> out_f32;
+        while (_running.load()) {
+            DWORD wait = WaitForSingleObject(_event, 50);
+            if (!_running.load()) {
                 break;
+            }
+            if (wait == WAIT_FAILED) {
+                set_error("the playback event wait failed");
+                break;
+            }
+            if (wait != WAIT_OBJECT_0) {
+                continue; // timeout: re-check _running
             }
 
             UINT32 padding = 0;
             HRESULT hr = _client->GetCurrentPadding(&padding);
-            if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
-                set_error("the playback device was unplugged or disabled");
-                _running = false;
-                break;
-            }
             if (FAILED(hr)) {
-                set_error(str_win_err(HRESULT_CODE(hr)));
-                _running = false;
+                set_error(hr == AUDCLNT_E_DEVICE_INVALIDATED
+                              ? "the playback device was unplugged or disabled"
+                              : str_win_err(HRESULT_CODE(hr)));
                 break;
             }
-
             if (padding >= _dev_buffer_frames) {
                 continue;
             }
             const UINT32 available = _dev_buffer_frames - padding;
-            const size_t wanted = (size_t)available * block;
+            const size_t wanted = (size_t)available * _dev_block_align;
 
             BYTE* pdata = nullptr;
             hr = _render_client->GetBuffer(available, &pdata);
             if (FAILED(hr)) {
-                // Every failure has to reach the UI. The old code only reported
-                // AUDCLNT_E_DEVICE_INVALIDATED and broke out silently for anything else, so a
-                // renderer that died left the phone sending into a ring nobody drained, with no
-                // error text anywhere.
                 set_error(hr == AUDCLNT_E_DEVICE_INVALIDATED
                               ? "the playback device was unplugged or disabled"
                               : str_win_err(HRESULT_CODE(hr)));
-                _running = false;
                 break;
             }
 
             size_t produced = 0;
             {
                 std::lock_guard<std::mutex> lock(_ring_mutex);
-                produced = take_locked(pdata, wanted, block);
+                produced = take_locked(pdata, available, in_f32, out_f32);
             }
-
-            // Starved: the rest of the device buffer becomes silence. Leaving it un-released would
-            // make the engine repeat whatever was there before.
             if (produced < wanted) {
                 std::memset(pdata + produced, 0, wanted - produced);
                 _starved_chunks++;
@@ -467,48 +546,69 @@ private:
 
             hr = _render_client->ReleaseBuffer(available, 0);
             if (FAILED(hr)) {
-                // Same reasoning as GetBuffer above: silence here would hide a dead renderer.
                 set_error(hr == AUDCLNT_E_DEVICE_INVALIDATED
                               ? "the playback device was unplugged or disabled"
                               : str_win_err(HRESULT_CODE(hr)));
-                _running = false;
                 break;
             }
         }
-
-        _opened = false;
+        _opened.store(false);
         spdlog::info("render loop stopped (starved {} times, dropped {} bytes)", _starved_chunks.load(),
                      _dropped_bytes.load());
     }
 
-    /**
-     * Moves up to `wanted` bytes from the ring into `dst`, converting the channel count on the way.
-     * Must be called with _ring_mutex held.
-     *
-     * The ring always holds 16-bit PCM in the *source* channel layout; the device may want a
-     * different one. Mono -> stereo is a copy, stereo -> mono is an average. Both are exact and
-     * allocate nothing.
-     */
-    size_t take_locked(uint8_t* dst, size_t wanted, size_t /*block*/)
+    inline void read_source_frame(size_t frame_index, int16_t& l, int16_t& r) const
     {
-        const int src_ch = _src_channels;
-        const int dev_ch = _dev_channels;
-        const size_t src_frame = (size_t)2 * src_ch;
-        const size_t dev_frame = (size_t)2 * dev_ch;
-
-        const size_t src_frames = _ring_size / src_frame;
-        const size_t dev_frames = wanted / dev_frame;
-        const size_t frames = std::min(src_frames, dev_frames);
-        if (frames == 0) {
-            return 0;
-        }
-
+        const size_t src_frame = (size_t)_src_block_align;
         const size_t cap = _ring.capacity();
-        auto* src = reinterpret_cast<const int16_t*>(_ring.data());
-        auto* out = reinterpret_cast<int16_t*>(dst);
+        const size_t base = (_ring_head + frame_index * src_frame) % cap;
+        auto sample_at = [&](size_t off) -> int16_t {
+            int16_t v = 0;
+            size_t pos = base + off;
+            if (pos >= cap) {
+                pos -= cap;
+            }
+            std::memcpy(&v, _ring.data() + pos, 2);
+            return v;
+        };
+        if (_src_channels == 1) {
+            l = r = sample_at(0);
+        } else {
+            l = sample_at(0);
+            r = sample_at(2);
+        }
+    }
 
-        if (src_ch == dev_ch) {
-            // Fast path: two memcpys at most, no per-sample loop.
+    inline void write_device_sample(uint8_t* dst, size_t frame, int ch, float v) const
+    {
+        if (_dev_is_float) {
+            auto* out = reinterpret_cast<float*>(dst);
+            out[frame * _dev_channels + ch] = v;
+        } else {
+            // 16-bit PCM (AUTOCONVERT fallback / native 16-bit device)
+            auto* out = reinterpret_cast<int16_t*>(dst);
+            long q = std::lrintf(std::clamp(v, -1.0f, 1.0f) * 32767.0f);
+            out[frame * _dev_channels + ch] = (int16_t)std::clamp<long>(q, -32768, 32767);
+        }
+    }
+
+    /**
+     * Fills up to `dev_frames` device frames into `dst` from the ring. Returns bytes written in the
+     * device layout. Must be called with _ring_mutex held.
+     */
+    size_t take_locked(uint8_t* dst, UINT32 dev_frames, std::vector<float>& in_f32, std::vector<float>& out_f32)
+    {
+        const size_t src_frame = (size_t)_src_block_align;
+        const size_t dev_frame = (size_t)_dev_block_align;
+        const size_t cap = _ring.capacity();
+
+        // ---- Path 1: device is 48 kHz and int16 in the same channel layout: direct copy.
+        if (_dev_rate == _src_rate && !_dev_is_float && _dev_bits == 16 && _dev_channels == _src_channels) {
+            const size_t src_frames = _ring_size / src_frame;
+            const size_t frames = std::min<size_t>(src_frames, dev_frames);
+            if (frames == 0) {
+                return 0;
+            }
             const size_t bytes = frames * src_frame;
             const size_t first = std::min(bytes, cap - _ring_head);
             std::memcpy(dst, _ring.data() + _ring_head, first);
@@ -520,29 +620,140 @@ private:
             return bytes;
         }
 
-        for (size_t i = 0; i < frames; i++) {
-            const size_t base = (_ring_head + i * src_frame) % cap;
-            // Read samples one at a time so the wrap point needs no special case.
-            auto sample_at = [&](size_t byte_off) -> int16_t {
-                int16_t v = 0;
-                std::memcpy(&v, _ring.data() + ((base + byte_off) % cap), sizeof(v));
-                return v;
-            };
-            if (src_ch == 1 && dev_ch == 2) {
-                const int16_t s = sample_at(0);
-                out[i * 2 + 0] = s;
-                out[i * 2 + 1] = s;
-            } else if (src_ch == 2 && dev_ch == 1) {
-                const int l = sample_at(0);
-                const int r = sample_at(2);
-                out[i] = (int16_t)((l + r) / 2);
+        // ---- Path 2: 48 kHz (no rate conversion), channel mapping + int16 -> device sample.
+        if (_dev_rate == _src_rate) {
+            const size_t src_frames = _ring_size / src_frame;
+            const size_t frames = std::min<size_t>(src_frames, dev_frames);
+            if (frames == 0) {
+                return 0;
+            }
+            for (size_t i = 0; i < frames; i++) {
+                int16_t l = 0, r = 0;
+                read_source_frame(i, l, r);
+                if (_dev_channels == 1) {
+                    const float m = ((int)l + (int)r) * (0.5f / 32768.0f);
+                    write_device_sample(dst, i, 0, m);
+                } else {
+                    const float fl = l / 32768.0f;
+                    const float fr = r / 32768.0f;
+                    write_device_sample(dst, i, 0, fl);
+                    for (int c = 1; c < _dev_channels; c++) {
+                        write_device_sample(dst, i, c, c == 1 ? fr : 0.0f);
+                    }
+                }
+            }
+            const size_t consumed = frames * src_frame;
+            _ring_head = (_ring_head + consumed) % cap;
+            _ring_size -= consumed;
+            return frames * dev_frame;
+        }
+
+        // ---- Path 3: device rate differs from 48 kHz -> soxr resampling (float32 interleaved).
+        if (!ensure_soxr()) {
+            // Last resort: no resampling possible -> silence.
+            return 0;
+        }
+        size_t written_frames = 0;
+        size_t need = dev_frames;
+
+        // Drain pending resampled frames first.
+        const size_t pending_frames = (_soxr_pending.size() / _dev_channels) - _soxr_pending_off;
+        if (pending_frames > 0 && need > 0) {
+            const size_t take = std::min(need, pending_frames);
+            for (size_t i = 0; i < take; i++) {
+                const size_t base = (_soxr_pending_off + i) * _dev_channels;
+                for (int c = 0; c < _dev_channels; c++) {
+                    write_device_sample(dst, written_frames + i, c, _soxr_pending[base + c]);
+                }
+            }
+            _soxr_pending_off += take;
+            written_frames += take;
+            need -= take;
+            if (_soxr_pending_off * _dev_channels >= _soxr_pending.size()) {
+                _soxr_pending.clear();
+                _soxr_pending_off = 0;
             }
         }
 
-        const size_t consumed = frames * src_frame;
-        _ring_head = (_ring_head + consumed) % cap;
-        _ring_size -= consumed;
-        return frames * dev_frame;
+        if (need > 0) {
+            const size_t src_frames_avail = _ring_size / src_frame;
+            if (src_frames_avail > 0) {
+                // Feed slightly more than needed to cover the resampler filter delay.
+                size_t in_frames = (size_t)std::ceil((double)need * (double)_src_rate / (double)_dev_rate) + 64;
+                in_frames = std::min(in_frames, src_frames_avail);
+                in_f32.resize(in_frames * _dev_channels);
+                for (size_t i = 0; i < in_frames; i++) {
+                    int16_t l = 0, r = 0;
+                    read_source_frame(i, l, r);
+                    if (_dev_channels == 1) {
+                        in_f32[i] = ((int)l + (int)r) * (0.5f / 32768.0f);
+                    } else {
+                        in_f32[i * _dev_channels] = l / 32768.0f;
+                        for (int c = 1; c < _dev_channels; c++) {
+                            in_f32[i * _dev_channels + c] = c == 1 ? r / 32768.0f : 0.0f;
+                        }
+                    }
+                }
+                const size_t out_cap = need + in_frames + 512;
+                out_f32.resize(out_cap * _dev_channels);
+                size_t idone = 0;
+                size_t odone = 0;
+                soxr_error_t err = soxr_process(_soxr_handle, in_f32.data(), in_frames, &idone,
+                                                out_f32.data(), out_cap, &odone);
+                if (err) {
+                    if (!_soxr_error_logged) {
+                        _soxr_error_logged = true;
+                        spdlog::error("render: soxr_process failed: {}; dropping input and playing silence", err);
+                    }
+                    // Drop what was fed instead of retrying the same input on every callback forever.
+                    const size_t drop = in_frames * src_frame;
+                    _ring_head = (_ring_head + drop) % cap;
+                    _ring_size -= drop;
+                }
+                if (!err && idone > 0) {
+                    const size_t consumed = idone * src_frame;
+                    _ring_head = (_ring_head + consumed) % cap;
+                    _ring_size -= consumed;
+                }
+                if (!err && odone > 0) {
+                    const size_t take = std::min(need, odone);
+                    for (size_t i = 0; i < take; i++) {
+                        for (int c = 0; c < _dev_channels; c++) {
+                            write_device_sample(dst, written_frames + i, c,
+                                                out_f32[i * _dev_channels + c]);
+                        }
+                    }
+                    written_frames += take;
+                    need -= take;
+                    if (odone > take) {
+                        if (_soxr_pending_off > 0) {
+                            _soxr_pending.erase(_soxr_pending.begin(),
+                                                _soxr_pending.begin() + _soxr_pending_off * _dev_channels);
+                            _soxr_pending_off = 0;
+                        }
+                        _soxr_pending.insert(_soxr_pending.end(), out_f32.begin() + take * _dev_channels,
+                                             out_f32.begin() + odone * _dev_channels);
+                    }
+                }
+            }
+        }
+        return written_frames * dev_frame;
+    }
+
+    bool ensure_soxr()
+    {
+        if (_soxr_handle) {
+            return true;
+        }
+        soxr_error_t err = nullptr;
+        soxr_io_spec_t io = soxr_io_spec(SOXR_FLOAT32_I, SOXR_FLOAT32_I);
+        soxr_quality_spec_t q = soxr_quality_spec(SOXR_HQ, 0);
+        _soxr_handle = soxr_create(_src_rate, _dev_rate, (unsigned)_dev_channels, &err, &io, &q, nullptr);
+        if (!_soxr_handle) {
+            set_error("the playback resampler could not be created");
+            return false;
+        }
+        return true;
     }
 
     void set_error(const std::string& message)
@@ -554,41 +765,48 @@ private:
         spdlog::error("render: {}", message);
     }
 
-    // COM / WASAPI objects
+    // COM / WASAPI objects (created, used and released on the render thread)
     bool _com_initialized = false;
     wil::com_ptr<IMMDeviceEnumerator> _enumerator;
     wil::com_ptr<IMMDevice> _device;
     wil::com_ptr<IAudioClient> _client;
     wil::com_ptr<IAudioRenderClient> _render_client;
+    HANDLE _event = nullptr;
 
-    // Negotiated device format
-    std::vector<uint8_t> _format;   // full WAVEFORMATEX(+ext) block
+    // Device format
+    std::vector<uint8_t> _format;
     int _dev_rate = 0;
     int _dev_channels = 0;
     int _dev_bits = 16;
+    bool _dev_is_float = false;
     WORD _dev_block_align = 0;
     UINT32 _dev_buffer_frames = 0;
-    int _stream_flags = 0;
 
-    // Source format (what the phone sends)
+    // Source format (from the phone)
     int _src_rate = 48000;
     int _src_channels = 1;
-    int _src_bytes_per_sample = 2;
     WORD _src_block_align = 2;
+    std::string _device_id;
 
-    // Ring buffer
+    // Ring buffer (source layout, 16-bit)
     mutable std::mutex _ring_mutex;
     std::vector<uint8_t> _ring;
     size_t _ring_head = 0;
     size_t _ring_size = 0;
+    int _ring_ms = 120;
     std::atomic<uint64_t> _dropped_bytes{ 0 };
     std::atomic<uint64_t> _starved_chunks{ 0 };
+
+    // Resampler state (render thread only)
+    soxr_t _soxr_handle = nullptr;
+    std::vector<float> _soxr_pending;
+    size_t _soxr_pending_off = 0;
+    bool _soxr_error_logged = false;
 
     // Lifetime
     std::atomic<bool> _running{ false };
     std::atomic<bool> _opened{ false };
     std::thread _thread;
-    std::mutex _api_mutex;
 
     mutable std::mutex _error_mutex;
     std::string _error;

@@ -93,11 +93,52 @@ suspend fun ByteWriteChannel.writeShortLEWith(payload: ByteArray) {
     flush()
 }
 
-/** u32 command followed by a u32 payload, as one packet: the PC reads both back to back. */
+/** u32 command + u32 value as one packet (also used by CMD_CLIENT_CAPS + caps). */
 suspend fun ByteWriteChannel.writeCMDWithInt(cmd: CMD, value: Int) {
     writePacket(Buffer().apply {
         writeIntLe(cmd.ordinal)
         writeIntLe(value)
+    }.build())
+    flush()
+}
+
+/** `cmd_client_caps` + u32 capability bits in one packet. */
+suspend fun ByteWriteChannel.writeCMDWithCaps(cmd: CMD, caps: Int) {
+    writeCMDWithInt(cmd, caps)
+}
+
+/**
+ * `cmd_uplink_start` v2 in ONE packet: u16 channels + u8 source + u8 version(2) + u8 flags +
+ * u8 frame_ms_x10 + u8 codec + u16 reserved. Only sent after the v2 handshake succeeded.
+ */
+suspend fun ByteWriteChannel.writeUplinkStartV2(
+    channels: Int,
+    source: Int,
+    protoVersion: Int,
+    flags: Int,
+    frameMsX10: Int,
+    codec: Int,
+) {
+    writePacket(Buffer().apply {
+        writeIntLe(CMD.CMD_UPLINK_START.ordinal)
+        writeShortLe(channels.toShort())
+        writeByte(source.toByte())
+        writeByte(protoVersion.toByte())
+        writeByte(flags.toByte())
+        writeByte(frameMsX10.toByte())
+        writeByte(codec.toByte())
+        writeShortLe(0)
+    }.build())
+    flush()
+}
+
+/** `cmd_stats_report` + 6 x u32 little-endian (24-byte fixed body) as one packet. */
+suspend fun ByteWriteChannel.writeStatsReport(stats: IntArray) {
+    writePacket(Buffer().apply {
+        writeIntLe(CMD.CMD_STATS_REPORT.ordinal)
+        for (i in 0 until 6) {
+            writeIntLe(stats.getOrElse(i) { 0 })
+        }
     }.build())
     flush()
 }

@@ -17,6 +17,7 @@
 #include "network_manager.hpp"
 #include "formatter.hpp"
 #include "audio_manager.hpp"
+#include "opus_codec.hpp"
 
 #include <list>
 #include <ranges>
@@ -199,8 +200,37 @@ std::string network_manager::select_default_address(const std::vector<std::strin
     return address_list.front();
 }
 
+void network_manager::set_protocol_version(int proto_version)
+{
+    const int v = proto_version == 1 ? 1 : 2;
+    _configured_proto_version.store(v, std::memory_order_release);
+    // Live switch: drift control follows the configured version, and the capture loop pushes the
+    // same state into the framer so a v1→v2 switch does not leave the phone's drift stats ignored.
+    _drift_control_enabled.store(v >= 2, std::memory_order_release);
+}
+
+void network_manager::set_negotiation(int proto_version, int codec, int frame_ms_x10)
+{
+    set_protocol_version(proto_version);
+    _configured_codec.store(codec == 1 ? 1 : 0, std::memory_order_release);
+    _configured_frame_ms_x10.store(frame_ms_x10 > 0 ? frame_ms_x10 : 75, std::memory_order_release);
+}
+
 void network_manager::start_server(const std::string& host, uint16_t port, const audio_manager::capture_config& capture_config)
 {
+    _base_port = port;
+    set_negotiation(capture_config.proto_version,
+                    capture_config.codec == audio_manager::codec_t::codec_opus ? 1 : 0,
+                    capture_config.frame_ms_x10);
+    _drift_ppm.store(0, std::memory_order_relaxed);
+    _drift_control_enabled.store(capture_config.proto_version >= 2, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(_notice_mutex);
+        _codec_notice.clear();
+    }
+    _pcm_fallback_carry.clear();
+    _fb_seq = 0;
+    _fb_ts = 0;
     _ioc = std::make_shared<asio::io_context>();
     try {
     {
@@ -281,6 +311,20 @@ void network_manager::start_server(const std::string& host, uint16_t port, const
         spdlog::warn("uplink tcp listen failed (adb reverse uplink unavailable): {}", e.what());
     }
 
+    // v2 downlink TCP (port + 1) for adb reverse / loopback: same v2 frames, each prefixed by a
+    // u16 length. Best-effort: an old phone or plain Wi-Fi never touches it.
+    try {
+        ip::tcp::endpoint down_endpoint { ip::make_address(host), (uint16_t)(port + 1) };
+        tcp_acceptor downlink_acceptor(*_ioc, down_endpoint.protocol());
+        downlink_acceptor.set_option(ip::tcp::acceptor::reuse_address(true));
+        downlink_acceptor.bind(down_endpoint);
+        downlink_acceptor.listen();
+        asio::co_spawn(*_ioc, accept_downlink_tcp_loop(std::move(downlink_acceptor)), asio::detached);
+        spdlog::info("downlink tcp listen success on {}", down_endpoint);
+    } catch (const std::exception& e) {
+        spdlog::warn("downlink tcp listen failed (adb reverse downlink unavailable): {}", e.what());
+    }
+
     asio::co_spawn(*_ioc, uplink_guard_loop(), asio::detached);
 
     // Capture starts only after both sockets are bound. Starting it first meant that a UDP bind
@@ -338,11 +382,13 @@ void network_manager::stop_server()
         _uplink_id_of_peer.clear();
     }
     for (auto& info : uplinks) {
+        stop_uplink_thread(*info);
         if (info->render) {
             info->render->close();
         }
     }
     _uplink_count.store(0, std::memory_order_relaxed);
+    _pcm_fallback_carry.clear();
 
     _playing_peer_list.clear();
     _peer_count.store(0, std::memory_order_relaxed);
@@ -479,6 +525,153 @@ asio::awaitable<void> network_manager::read_loop(std::shared_ptr<tcp_socket> pee
                 it->second->saw_play_cmd = true;
                 it->second->last_tick = std::chrono::steady_clock::now();
             }
+        } else if (cmd == cmd_t::cmd_get_format_v2) {
+            // v2 handshake step 1: no request body. Reply cmd(9) + u32 len + AudioFormat(v2).
+            // An old PC never reaches here; a new PC with capture not ready answers CMD_ERROR(3).
+            if (_configured_proto_version.load(std::memory_order_acquire) == 1) {
+                // User forced PCM v1: answer exactly like an old PC (UNKNOWN_COMMAND) so a new
+                // phone falls back to CMD_GET_FORMAT + raw PCM on the same connection.
+                spdlog::info("{} v1 compatibility mode, asking peer to use legacy protocol", __func__);
+                co_await send_error(peer, 0);
+                continue;
+            }
+            const int configured_codec = _configured_codec.load(std::memory_order_acquire);
+            const int configured_frame = configured_codec == 1 ? 100
+                : _configured_frame_ms_x10.load(std::memory_order_acquire);
+            for (int i = 0; i < 30 && !_audio_manager->has_format(); ++i) {
+                steady_timer wait_timer(*_ioc);
+                wait_timer.expires_after(100ms);
+                std::error_code wait_ec;
+                std::tie(wait_ec) = co_await wait_timer.async_wait();
+                if (wait_ec) {
+                    break;
+                }
+            }
+            if (!_audio_manager->has_format()) {
+                spdlog::warn("{} no capture format yet, replying with cmd_error(3)", __func__);
+                co_await send_error(peer, 3);
+                continue;
+            }
+            {
+                std::shared_ptr<write_state_t> ws;
+                {
+                    std::lock_guard<std::mutex> lock(_write_states_mutex);
+                    if (auto it = _write_states.find(peer); it != _write_states.end()) {
+                        ws = it->second;
+                    }
+                }
+                if (ws) {
+                    std::lock_guard<std::mutex> state_lock(ws->mutex);
+                    ws->proto_version = 2;
+                    ws->codec = configured_codec;
+                    ws->frame_ms_x10 = configured_frame;
+                }
+            }
+            auto format = _audio_manager->get_format_v2_binary(
+                _base_port, configured_codec, configured_frame);
+            auto size = (uint32_t)format.size();
+            std::vector<uint8_t> reply(sizeof(cmd) + sizeof(size) + format.size());
+            size_t off = 0;
+            std::memcpy(reply.data() + off, &cmd, sizeof(cmd));
+            off += sizeof(cmd);
+            std::memcpy(reply.data() + off, &size, sizeof(size));
+            off += sizeof(size);
+            std::memcpy(reply.data() + off, format.data(), format.size());
+            if (!enqueue_write(peer, std::move(reply))) {
+                close_session(peer);
+                break;
+            }
+            spdlog::info("{} v2 format sent to {}", __func__, endpoint_text(*peer));
+        } else if (cmd == cmd_t::cmd_client_caps) {
+            // v2 handshake step 4: u32 phone capability bits. Final codec = PC configured Opus AND
+            // the phone can decode Opus -> Opus, else PCM (per-connection fallback).
+            uint32_t caps = 0;
+            auto [ec_caps, _caps] = co_await asio::async_read(*peer, asio::buffer(&caps, sizeof(caps)));
+            if (ec_caps) {
+                close_session(peer);
+                break;
+            }
+            constexpr uint32_t kCapOpusDecode = 1u << 1;
+            const int configured_codec = _configured_codec.load(std::memory_order_acquire);
+            const int configured_frame = configured_codec == 1 ? 100
+                : _configured_frame_ms_x10.load(std::memory_order_acquire);
+            int final_codec = (configured_codec == 1 && (caps & kCapOpusDecode)) ? 1 : 0;
+            int final_frame = final_codec == 1 ? 100 : configured_frame;
+            int final_encoding = -1;
+            if (configured_codec == 1 && final_codec == 0) {
+                // Opus fallback: broadcast_v2_frame rebuilds 7.5 ms 16-bit PCM frames from the
+                // Opus framer's 16-bit PCM payload, so advertise exactly that regardless of the
+                // configured bit depth/frame length.
+                final_frame = 75;
+                final_encoding = (int)audio_manager::encoding_t::encoding_s16;
+                {
+                    std::lock_guard<std::mutex> lock(_notice_mutex);
+                    _codec_notice = "手机不支持 Opus，已改用 PCM / Phone does not support Opus, using PCM";
+                }
+                spdlog::warn("{} phone lacks Opus decode, falling back to PCM", __func__);
+            }
+            {
+                std::shared_ptr<write_state_t> ws;
+                {
+                    std::lock_guard<std::mutex> lock(_write_states_mutex);
+                    if (auto it = _write_states.find(peer); it != _write_states.end()) {
+                        ws = it->second;
+                    }
+                }
+                if (ws) {
+                    std::lock_guard<std::mutex> state_lock(ws->mutex);
+                    ws->peer_caps = caps;
+                    ws->proto_version = 2;
+                    ws->codec = final_codec;
+                    ws->frame_ms_x10 = final_frame;
+                }
+            }
+            auto format = _audio_manager->get_format_v2_binary(_base_port, final_codec, final_frame,
+                                                                final_encoding);
+            auto size = (uint32_t)format.size();
+            std::vector<uint8_t> reply(sizeof(cmd) + sizeof(size) + format.size());
+            size_t off = 0;
+            std::memcpy(reply.data() + off, &cmd, sizeof(cmd));
+            off += sizeof(cmd);
+            std::memcpy(reply.data() + off, &size, sizeof(size));
+            off += sizeof(size);
+            std::memcpy(reply.data() + off, format.data(), format.size());
+            if (!enqueue_write(peer, std::move(reply))) {
+                close_session(peer);
+                break;
+            }
+            spdlog::info("{} caps=0x{:x} final codec={} frame_ms_x10={} encoding={}", __func__, caps,
+                         final_codec, final_frame, final_encoding);
+        } else if (cmd == cmd_t::cmd_stats_report) {
+            // Phone -> PC, 6 x u32 little-endian, no reply. Updated about once per second.
+            uint32_t stats[6]{};
+            auto [ec_stats, _stats] = co_await asio::async_read(*peer, asio::buffer(stats, sizeof(stats)));
+            if (ec_stats) {
+                close_session(peer);
+                break;
+            }
+            {
+                std::shared_ptr<write_state_t> ws;
+                {
+                    std::lock_guard<std::mutex> lock(_write_states_mutex);
+                    if (auto it = _write_states.find(peer); it != _write_states.end()) {
+                        ws = it->second;
+                    }
+                }
+                if (ws) {
+                    std::lock_guard<std::mutex> state_lock(ws->mutex);
+                    std::memcpy(ws->last_stats, stats, sizeof(stats));
+                }
+            }
+            if (auto it = _playing_peer_list.find(peer); it != _playing_peer_list.end()) {
+                std::memcpy(it->second->stats, stats, sizeof(stats));
+            }
+            {
+                std::lock_guard<std::mutex> lock(_notice_mutex);
+                std::memcpy(_peer_stats_cache, stats, sizeof(stats));
+            }
+            update_drift_feedback(stats);
+            continue;
         } else if (cmd == cmd_t::cmd_heartbeat) {
             auto it = _playing_peer_list.find(peer);
             if (it != _playing_peer_list.end()) {
@@ -513,7 +706,50 @@ asio::awaitable<void> network_manager::read_loop(std::shared_ptr<tcp_socket> pee
                 continue;
             }
 
-            int id = add_uplink_peer(channels, source, {});
+            // v2 extension (6 bytes) is only present when this control connection negotiated v2.
+            // An old phone never sends it, and a new phone only sends it after CMD_GET_FORMAT_V2
+            // succeeded, so the control stream stays aligned in every mixed-version pairing.
+            int peer_proto = 1;
+            {
+                std::shared_ptr<write_state_t> ws;
+                {
+                    std::lock_guard<std::mutex> lock(_write_states_mutex);
+                    if (auto it = _write_states.find(peer); it != _write_states.end()) {
+                        ws = it->second;
+                    }
+                }
+                if (ws) {
+                    std::lock_guard<std::mutex> state_lock(ws->mutex);
+                    peer_proto = ws->proto_version;
+                }
+            }
+            int up_flags = 0;
+            int up_frame_ms = 100;
+            int up_codec = 0;
+            if (peer_proto >= 2) {
+                uint8_t ext[6]{};
+                auto [ec_ext, _ext] = co_await asio::async_read(*peer, asio::buffer(ext, sizeof(ext)));
+                if (ec_ext) {
+                    close_session(peer);
+                    break;
+                }
+                const uint8_t ver = ext[0];
+                up_flags = ext[1];
+                up_frame_ms = ext[2];
+                up_codec = ext[3];
+                if (ver != 2 || up_codec > 1 || (up_frame_ms != 100 && up_frame_ms != 75 && up_frame_ms != 50)) {
+                    spdlog::warn("{} bad uplink v2 ext ver={} flags={} frame_ms_x10={} codec={}",
+                                 __func__, (int)ver, up_flags, up_frame_ms, up_codec);
+                    co_await send_error(peer, 2);
+                    continue;
+                }
+                // PCM mono 10 ms / stereo 7.5 ms; Opus always 10 ms.
+                if (up_frame_ms == 100 && channels == 2 && up_codec == 0) {
+                    up_frame_ms = 75; // 10 ms stereo PCM exceeds one datagram
+                }
+            }
+
+            int id = add_uplink_peer(channels, source, {}, peer_proto, up_flags, up_frame_ms, up_codec);
             if (id <= 0) {
                 co_await send_error(peer, 2);
                 continue;
@@ -540,6 +776,22 @@ asio::awaitable<void> network_manager::read_loop(std::shared_ptr<tcp_socket> pee
             if (ec5) {
                 close_session(peer);
                 break;
+            }
+            bool owned = false;
+            {
+                std::lock_guard<std::mutex> lock(_uplink_mutex);
+                auto it = _uplink_id_of_peer.find(peer);
+                if (it != _uplink_id_of_peer.end()) {
+                    owned = std::find(it->second.begin(), it->second.end(), id) != it->second.end();
+                }
+            }
+            if (!owned) {
+                // Ids are small sequential integers, so without this check any control connection
+                // could stop another phone's lane by guessing the id.
+                spdlog::warn("{} ignored id:{} from {} (not owned by this connection)", __func__, id,
+                             endpoint_text(*peer));
+                co_await send_error(peer, 0);
+                continue;
             }
             remove_uplink(id);
             std::vector<uint8_t> ack(sizeof(cmd));
@@ -761,6 +1013,19 @@ auto network_manager::close_session(std::shared_ptr<tcp_socket>& peer) -> playin
     // A dropped control connection also owns an uplink (if any). Both removals are idempotent, and
     // read_loop / heartbeat_loop routinely both land here for the same peer.
     remove_uplink_by_peer(peer);
+    if (auto pit = _playing_peer_list.find(peer); pit != _playing_peer_list.end()) {
+        auto& info = pit->second;
+        std::lock_guard<std::mutex> dlock(info->downlink_mutex);
+        if (info->downlink_sock) {
+            std::error_code ignore;
+            info->downlink_sock->shutdown(ip::tcp::socket::shutdown_both, ignore);
+            ignore.clear();
+            info->downlink_sock->close(ignore);
+            info->downlink_sock.reset();
+        }
+        info->downlink_tcp = false;
+        info->downlink_queue.clear();
+    }
     auto it = remove_playing_peer(peer);
 
     // Close the outbound queue before the socket: a drain coroutine still in flight sees
@@ -798,6 +1063,26 @@ int network_manager::add_playing_peer(std::shared_ptr<tcp_socket>& peer)
     // cmd_play / cmd_pause. Hold audio until then, or the instant "Connect" is pressed sound
     // starts while the phone still shows "not receiving".
     info->playing = false;
+    // Snapshot the handshake negotiation for this peer: v2 fields only exist when cmd_get_format_v2
+    // + cmd_client_caps ran on this connection; an old phone leaves proto_version at 1.
+    {
+        std::shared_ptr<write_state_t> ws;
+        {
+            std::lock_guard<std::mutex> lock(_write_states_mutex);
+            if (auto sit = _write_states.find(peer); sit != _write_states.end()) {
+                ws = sit->second;
+            }
+        }
+        if (ws) {
+            std::lock_guard<std::mutex> state_lock(ws->mutex);
+            info->proto_version = ws->proto_version;
+            info->codec = ws->codec;
+            info->frame_ms_x10 = ws->frame_ms_x10;
+        }
+    }
+    info->need_reset_flag = true;
+    // A new phone may have a different clock; start drift compensation from neutral.
+    _drift_ppm.store(0, std::memory_order_relaxed);
     _peer_count.fetch_add(1, std::memory_order_relaxed);
 
     spdlog::trace("{} add id:{} tcp://{}", __func__, info->id, endpoint_text(*peer));
@@ -836,14 +1121,28 @@ void network_manager::fill_udp_peer(int id, asio::ip::udp::endpoint udp_peer)
         return;
     }
 
+    const bool changed = it->second->udp_peer != udp_peer;
     it->second->udp_peer = udp_peer;
+    if (changed && it->second->proto_version >= 2) {
+        // The transport (or its endpoint) just appeared/changed: the next frame on it must carry
+        // FLAG_RESET, even if an earlier frame consumed the flag while nothing was ready yet.
+        std::lock_guard<std::mutex> lock(it->second->downlink_mutex);
+        it->second->need_reset_flag = true;
+    }
     // Compat with old apps: they never send cmd_play / cmd_pause. The UDP registration is the
-    // discriminator — new apps send cmd_pause right after the handshake, long before this point;
-    // anything still silent here is a legacy client.
-    if (!it->second->saw_play_cmd) {
+    // discriminator — new v1 apps send cmd_pause right after the handshake, long before this
+    // point; anything still silent here is a legacy client. v2 apps also send registration, but
+    // they always state their intent explicitly with cmd_play / cmd_pause, and the registration
+    // can race ahead of that command on a different socket — never start v2 playback from it.
+    if (it->second->proto_version < 2 && !it->second->saw_play_cmd) {
         it->second->playing = true;
     }
-    spdlog::info("{} fill udp peer id:{} tcp://{} udp://{}", __func__, id, endpoint_text(*it->first), udp_peer);
+    if (changed) {
+        spdlog::info("{} fill udp peer id:{} tcp://{} udp://{}", __func__, id, endpoint_text(*it->first), udp_peer);
+    } else {
+        // v2 phones repeat the registration until the first datagram arrives; don't fill the log.
+        spdlog::trace("{} refresh udp peer id:{} udp://{}", __func__, id, udp_peer);
+    }
 }
 
 // ---------------------------------------------------------------- uplink
@@ -855,8 +1154,10 @@ std::shared_ptr<network_manager::uplink_peer_t> network_manager::find_uplink(int
     return it == _uplink_peer_list.end() ? nullptr : it->second;
 }
 
-int network_manager::add_uplink_peer(int channels, uint8_t source, asio::ip::udp::endpoint udp_peer)
+int network_manager::add_uplink_peer(int channels, uint8_t source, asio::ip::udp::endpoint udp_peer,
+                                     int proto_version, int flags, int frame_ms_x10, int codec)
 {
+    (void)flags;
     // Its own counter: reusing add_playing_peer's `g_id` would hand out ids that already identify a
     // playback peer, and fill_udp_peer looks up by id.
     static int g_uplink_id = 0;
@@ -890,6 +1191,26 @@ int network_manager::add_uplink_peer(int channels, uint8_t source, asio::ip::udp
     info->udp_peer = udp_peer;
     info->last_tick = std::chrono::steady_clock::now();
     info->render = render;
+    info->proto_version = proto_version;
+
+    if (proto_version >= 2) {
+        // Uplink jitter buffer + PLC live on the PC side; the phone only keeps a short send queue.
+        const int samples = codec == 1 ? 480 : std::max(1, 48000 * (frame_ms_x10 > 0 ? frame_ms_x10 : 100) / 10000);
+        info->codec = codec;
+        info->frame_ms_x10 = frame_ms_x10;
+        info->frame_samples = samples;
+        info->jitter = std::make_shared<uplink_jitter>();
+        info->jitter->configure(48000, channels, samples, 25, 80);
+        if (codec == 1) {
+            info->opus_dec = std::make_shared<opus_decoder>();
+            if (!info->opus_dec->create(48000, channels)) {
+                spdlog::error("{} opus decoder create failed (upsink lane id {})", __func__, info->id);
+                info->opus_dec.reset();
+                info->render->close();
+                return 0;
+            }
+        }
+    }
 
     {
         // Insertion must be mutually exclusive with the UI's get_uplink_summary().
@@ -897,9 +1218,53 @@ int network_manager::add_uplink_peer(int channels, uint8_t source, asio::ip::udp
         _uplink_peer_list[info->id] = info;
     }
     _uplink_count.fetch_add(1, std::memory_order_relaxed);
-    spdlog::info("{} add id:{} channels:{} source:{} device:{}", __func__, info->id, channels, (int)source,
-                 device.empty() ? "default" : device);
+
+    if (proto_version >= 2 && info->jitter) {
+        info->jitter_running.store(true, std::memory_order_release);
+        auto self = shared_from_this();
+        info->jitter_thread = std::thread([self, info] {
+            std::vector<int16_t> buf((size_t)info->frame_samples * info->channels);
+            while (info->jitter_running.load(std::memory_order_acquire)) {
+                bool plc = false;
+                if (!info->jitter->pop(buf.data(), (size_t)info->frame_samples, plc)) {
+                    continue; // 50 ms timeout / stop; loop re-checks the flag
+                }
+                if (!info->jitter_running.load(std::memory_order_acquire)) {
+                    break;
+                }
+                float scale;
+                {
+                    std::lock_guard<std::mutex> lock(self->_uplink_cfg_mutex);
+                    scale = self->_uplink_volume[info->source] * self->_uplink_gain[info->source];
+                }
+                if (scale != 1.0f) {
+                    for (auto& s : buf) {
+                        int32_t v = (int32_t)(s * scale);
+                        s = (int16_t)std::clamp(v, -32768, 32767);
+                    }
+                }
+                if (info->render) {
+                    info->render->write(reinterpret_cast<const uint8_t*>(buf.data()), buf.size() * 2);
+                }
+            }
+        });
+    }
+
+    spdlog::info("{} add id:{} channels:{} source:{} device:{} proto:{} codec:{} frame_samples:{}",
+                 __func__, info->id, channels, (int)source, device.empty() ? "default" : device,
+                 proto_version, codec, info->frame_samples);
     return info->id;
+}
+
+void network_manager::stop_uplink_thread(uplink_peer_t& info)
+{
+    if (info.jitter) {
+        info.jitter->request_stop();
+    }
+    info.jitter_running.store(false, std::memory_order_release);
+    if (info.jitter_thread.joinable()) {
+        info.jitter_thread.join();
+    }
 }
 
 void network_manager::remove_uplink(int id)
@@ -925,6 +1290,8 @@ void network_manager::remove_uplink(int id)
             }
         }
     }
+    // Join the jitter consumer before closing the renderer: it calls render->write().
+    stop_uplink_thread(*info);
     // close() outside the lock: it joins the renderer thread (tens of ms) and must not block UI refresh.
     if (info->render) {
         info->render->close();
@@ -959,6 +1326,39 @@ void network_manager::feed_uplink(int id, const uint8_t* data, size_t bytes)
     up->last_tick = std::chrono::steady_clock::now();
     up->bytes.fetch_add(bytes, std::memory_order_relaxed);
 
+    // ---- v2 uplink: parse the 14-byte header, decode Opus if needed, push PCM into the jitter buffer.
+    // The network thread only does the light decode/enqueue; jitter pop + PLC + render->write run on
+    // the lane's own jitter thread.
+    if (up->proto_version >= 2 && up->jitter) {
+        pcm_v2::header h;
+        if (!pcm_v2::parse_header(data, bytes, h)) {
+            spdlog::trace("uplink v2 malformed frame id:{} len:{}", id, bytes);
+            return;
+        }
+        const uint8_t* payload = data + pcm_v2::kHeaderSize;
+        const size_t payload_len = h.payload_len;
+        const size_t expected = (size_t)up->frame_samples * up->channels * 2;
+        if (h.flags & pcm_v2::kFlagOpus) {
+            if (!up->opus_dec || payload_len == 0) {
+                return;
+            }
+            std::vector<int16_t> decoded((size_t)up->frame_samples * up->channels);
+            const int n = up->opus_dec->decode(payload, (int)payload_len, decoded.data(), up->frame_samples);
+            if (n <= 0) {
+                return;
+            }
+            up->jitter->push(h.seq, reinterpret_cast<const uint8_t*>(decoded.data()), (size_t)n * up->channels * 2);
+        } else {
+            if (payload_len != expected) {
+                spdlog::trace("uplink v2 payload_len {} != expected {} id:{}", payload_len, expected, id);
+                return;
+            }
+            up->jitter->push(h.seq, payload, payload_len);
+        }
+        return;
+    }
+
+    // ---- v1 fallback (old phone): bare PCM straight to the renderer.
     // Volume and gain are per lane, applied to the 16-bit samples on the way in. With both at
     // 100 % this is a straight copy: no rounding, no clamp, nothing to hear.
     float scale;
@@ -1001,6 +1401,14 @@ std::vector<std::pair<int, std::string>> network_manager::get_uplink_summary() c
         // microphone and once for its output.
         os << (info->source == 1 ? "out " : "mic ") << info->channels << "ch  "
            << static_cast<double>(info->bytes.load()) / (1024.0 * 1024.0) << " MB";
+        if (info->proto_version >= 2 && info->jitter) {
+            const jitter_stats st = info->jitter->stats();
+            os << "  buf " << info->jitter->buffered_ms() << "ms"
+               << "  late " << st.late
+               << "  plc " << st.plc
+               << "  lost " << st.missing
+               << "  drop " << st.dropped;
+        }
         out.emplace_back(id, os.str());
     }
     return out;
@@ -1047,8 +1455,23 @@ asio::awaitable<void> network_manager::accept_uplink_udp_loop()
                     up->last_tick = std::chrono::steady_clock::now();
                     spdlog::info("{} registered id:{} udp://{}", __func__, id, from);
                 } else {
-                    spdlog::warn("{} ignored registration for id:{} from udp://{} (already udp://{})",
-                                 __func__, id, from, up->udp_peer);
+                    // The phone re-sends this registration every 2 s from its current socket so a
+                    // NAT rebind or Wi-Fi path change heals. Accept the new endpoint once the old
+                    // one has gone quiet: a stray 4-byte block must not steal a live lane, but a
+                    // dead endpoint that keeps rejecting the new registration would silence the
+                    // lane forever.
+                    const auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             std::chrono::steady_clock::now() - up->last_tick)
+                                             .count();
+                    if (idle_ms >= 1500) {
+                        spdlog::info("{} re-registered id:{} udp://{} -> udp://{} (old endpoint idle {} ms)",
+                                     __func__, id, up->udp_peer, from, idle_ms);
+                        up->udp_peer = from;
+                        up->last_tick = std::chrono::steady_clock::now();
+                    } else {
+                        spdlog::warn("{} ignored registration for id:{} from udp://{} (already udp://{}, active {} ms ago)",
+                                     __func__, id, from, up->udp_peer, idle_ms);
+                    }
                 }
             } else {
                 spdlog::warn("{} unknown uplink id:{} udp://{}", __func__, id, from);
@@ -1156,6 +1579,343 @@ asio::awaitable<void> network_manager::uplink_guard_loop()
             spdlog::info("{} timeout id:{}", __func__, id);
             remove_uplink(id);
         }
+    }
+}
+
+// ---------------------------------------------------------------- v2 downlink (UDP + TCP port+1)
+
+asio::awaitable<void> network_manager::accept_downlink_tcp_loop(tcp_acceptor acceptor)
+{
+    while (true) {
+        auto sock = std::make_shared<tcp_socket>(acceptor.get_executor());
+        auto [ec] = co_await acceptor.async_accept(*sock);
+        if (ec) {
+            if (ec != asio::error::operation_aborted) {
+                spdlog::info("{} {}", __func__, ec);
+            }
+            co_return;
+        }
+        std::error_code nd_ec;
+        sock->set_option(ip::tcp::no_delay(true), nd_ec);
+        spdlog::info("downlink tcp accept {}", endpoint_text(*sock));
+        asio::co_spawn(*_ioc, handle_downlink_tcp(sock), asio::detached);
+    }
+}
+
+asio::awaitable<void> network_manager::handle_downlink_tcp(std::shared_ptr<tcp_socket> sock)
+{
+    uint32_t playback_id = 0;
+    auto [ec, n] = co_await asio::async_read(*sock, asio::buffer(&playback_id, sizeof(playback_id)));
+    if (ec || n != sizeof(playback_id)) {
+        std::error_code ignore;
+        sock->close(ignore);
+        co_return;
+    }
+
+    std::shared_ptr<peer_info_t> found;
+    for (auto& [control, info] : _playing_peer_list) {
+        if (info->id == (int)playback_id) {
+            found = info;
+            break;
+        }
+    }
+    if (!found) {
+        spdlog::warn("{} unknown playback id {} from {}", __func__, playback_id, endpoint_text(*sock));
+        std::error_code ignore;
+        sock->close(ignore);
+        co_return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(found->downlink_mutex);
+        if (found->downlink_sock) {
+            std::error_code ignore;
+            found->downlink_sock->shutdown(ip::tcp::socket::shutdown_both, ignore);
+            ignore.clear();
+            found->downlink_sock->close(ignore);
+        }
+        found->downlink_sock = sock;
+        found->downlink_tcp = true;
+        found->downlink_gen++;
+        found->downlink_queue.clear();
+        // The old drain (if any) belongs to the previous generation; the next send starts a fresh
+        // one for this socket.
+        found->downlink_writing = false;
+        found->need_reset_flag = true;
+    }
+    spdlog::info("{} downlink tcp attached playback id:{} {}", __func__, playback_id, endpoint_text(*sock));
+    asio::co_spawn(*_ioc, watch_downlink_tcp(sock, found), asio::detached);
+    co_return;
+}
+
+asio::awaitable<void> network_manager::watch_downlink_tcp(std::shared_ptr<tcp_socket> sock, std::shared_ptr<peer_info_t> info)
+{
+    // Wait for the phone to close the downlink TCP connection (it never sends bytes on it).
+    char byte = 0;
+    auto [ec, n] = co_await asio::async_read(*sock, asio::buffer(&byte, 1));
+    (void)n;
+    (void)ec;
+    {
+        std::lock_guard<std::mutex> lock(info->downlink_mutex);
+        if (info->downlink_sock == sock) {
+            info->downlink_sock.reset();
+            info->downlink_tcp = false;
+            info->downlink_queue.clear();
+        }
+    }
+    std::error_code ignore;
+    sock->close(ignore);
+    spdlog::info("{} downlink tcp detached", __func__);
+}
+
+asio::awaitable<void> network_manager::drain_downlink_tcp(std::shared_ptr<peer_info_t> info)
+{
+    uint64_t my_gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(info->downlink_mutex);
+        my_gen = info->downlink_gen;
+    }
+    while (true) {
+        std::shared_ptr<std::vector<uint8_t>> frame;
+        std::shared_ptr<tcp_socket> sock;
+        {
+            std::lock_guard<std::mutex> lock(info->downlink_mutex);
+            if (info->downlink_gen != my_gen) {
+                // The socket was replaced by a newer attachment; that generation owns the state.
+                co_return;
+            }
+            if (!info->downlink_tcp || !info->downlink_sock || info->downlink_queue.empty()) {
+                info->downlink_writing = false;
+                co_return;
+            }
+            frame = info->downlink_queue.front();
+            info->downlink_queue.pop_front();
+            sock = info->downlink_sock;
+        }
+        const size_t len = frame->size();
+        std::vector<uint8_t> packet(2 + len);
+        const uint16_t prefix = (uint16_t)len;
+        std::memcpy(packet.data(), &prefix, 2);
+        std::memcpy(packet.data() + 2, frame->data(), len);
+        auto [ec, written] = co_await asio::async_write(*sock, asio::buffer(packet));
+        (void)written;
+        if (ec) {
+            std::lock_guard<std::mutex> lock(info->downlink_mutex);
+            if (info->downlink_gen == my_gen) {
+                info->downlink_queue.clear();
+                info->downlink_sock.reset();
+                info->downlink_tcp = false;
+                info->downlink_writing = false;
+            }
+            spdlog::trace("{} {}", __func__, ec);
+            co_return;
+        }
+    }
+}
+
+void network_manager::send_v2_frame_to_peer(const std::shared_ptr<peer_info_t>& info,
+                                             const std::shared_ptr<std::vector<uint8_t>>& frame)
+{
+    if (!info || !frame || frame->size() < pcm_v2::kHeaderSize || !_ioc) {
+        return;
+    }
+
+    std::shared_ptr<std::vector<uint8_t>> out;
+    bool queued_tcp = false;
+    bool start_drain = false;
+    bool send_udp = false;
+    {
+        std::lock_guard<std::mutex> lock(info->downlink_mutex);
+        const bool tcp_ready = info->downlink_tcp && info->downlink_sock && info->downlink_sock->is_open();
+        const bool udp_ready = info->udp_peer.port() != 0 && _udp_server != nullptr;
+        if (!tcp_ready && !udp_ready) {
+            // No transport is ready yet (UDP registration or TCP attach still in flight). Keep the
+            // reset flag armed so the first frame that can actually be delivered carries it.
+            return;
+        }
+        out = frame;
+        if (info->need_reset_flag) {
+            out = std::make_shared<std::vector<uint8_t>>(*frame);
+            (*out)[3] |= pcm_v2::kFlagReset;
+            info->need_reset_flag = false;
+        }
+        if (tcp_ready) {
+            info->downlink_queue.push_back(out);
+            // Cap the queue at ~0.5 s; drop the oldest frame rather than grow latency, but never
+            // evict a pending FLAG_RESET frame while another frame can be dropped instead.
+            while (info->downlink_queue.size() > 64) {
+                auto victim = info->downlink_queue.begin();
+                if (info->downlink_queue.size() > 1 &&
+                    (victim->get()->at(3) & pcm_v2::kFlagReset) != 0) {
+                    ++victim;
+                }
+                info->downlink_queue.erase(victim);
+            }
+            queued_tcp = true;
+            if (!info->downlink_writing) {
+                info->downlink_writing = true;
+                start_drain = true;
+            }
+        } else {
+            send_udp = true;
+        }
+    }
+    if (queued_tcp) {
+        if (start_drain) {
+            asio::co_spawn(*_ioc, drain_downlink_tcp(info), asio::detached);
+        }
+        return;
+    }
+    if (send_udp && _udp_server) {
+        _udp_server->async_send_to(
+            asio::buffer(*out), info->udp_peer,
+            [out](const asio::error_code& ec, std::size_t /*bytes*/) {
+                if (ec && ec != asio::error::would_block) {
+                    spdlog::trace("udp v2 send failed: {}", ec.message());
+                }
+            });
+    }
+}
+
+void network_manager::send_udp_chunks_to_peer(const std::shared_ptr<peer_info_t>& info,
+                                               const std::shared_ptr<std::vector<uint8_t>>& pcm)
+{
+    if (!info || !pcm || pcm->empty() || !_ioc || !_udp_server) {
+        return;
+    }
+    if (info->udp_peer.port() == 0) {
+        return;
+    }
+    constexpr size_t max_seg = 1464; // aligned to 16-bit stereo (4 B)
+    for (size_t pos = 0; pos < pcm->size(); pos += max_seg) {
+        const size_t n = std::min(max_seg, pcm->size() - pos);
+        auto chunk = std::make_shared<std::vector<uint8_t>>(pcm->begin() + pos, pcm->begin() + pos + n);
+        _udp_server->async_send_to(
+            asio::buffer(*chunk), info->udp_peer,
+            [chunk](const asio::error_code& ec, std::size_t /*bytes*/) {
+                if (ec && ec != asio::error::would_block) {
+                    spdlog::trace("udp v1 send failed: {}", ec.message());
+                }
+            });
+    }
+}
+
+void network_manager::broadcast_v2_frame(const uint8_t* frame, size_t frame_len,
+                                         const uint8_t* pcm, size_t pcm_len, uint8_t flags)
+{
+    if (!_ioc || !frame || frame_len < pcm_v2::kHeaderSize) {
+        return;
+    }
+    auto frame_copy = std::make_shared<std::vector<uint8_t>>(frame, frame + frame_len);
+    std::shared_ptr<std::vector<uint8_t>> pcm_copy;
+    if (pcm && pcm_len > 0) {
+        pcm_copy = std::make_shared<std::vector<uint8_t>>(pcm, pcm + pcm_len);
+    }
+
+    asio::post(*_ioc, [self = shared_from_this(), frame_copy, pcm_copy, flags] {
+        if (!self->_ioc) {
+            return;
+        }
+        const bool is_opus = (flags & pcm_v2::kFlagOpus) != 0;
+
+        // If the PC is encoding Opus but a v2 peer negotiated PCM (phone lacks Opus), rebuild the
+        // same audio as 7.5 ms PCM v2 frames from the Opus frame's PCM payload. The 480-frame PCM
+        // blocks accumulate in a carry so every frame is a full 360-frame / 1440-byte payload.
+        std::vector<std::shared_ptr<std::vector<uint8_t>>> fallback_frames;
+        bool need_pcm_fallback = false;
+        if (is_opus) {
+            for (auto& [peer, info] : self->_playing_peer_list) {
+                if (info->playing && info->proto_version >= 2 && info->codec == 0) {
+                    need_pcm_fallback = true;
+                    break;
+                }
+            }
+        }
+        if (is_opus && pcm_copy && need_pcm_fallback) {
+            self->_pcm_fallback_carry.insert(self->_pcm_fallback_carry.end(), pcm_copy->begin(), pcm_copy->end());
+            constexpr size_t kFrames = 360;
+            constexpr size_t kFrameBytes = kFrames * 2 * 2;
+            while (self->_pcm_fallback_carry.size() >= kFrameBytes) {
+                bool all_zero = true;
+                for (size_t i = 0; i < kFrameBytes; i++) {
+                    if (self->_pcm_fallback_carry[i] != 0) {
+                        all_zero = false;
+                        break;
+                    }
+                }
+                auto f = std::make_shared<std::vector<uint8_t>>(pcm_v2::kHeaderSize + kFrameBytes);
+                pcm_v2::write_header(f->data(), self->_fb_seq, self->_fb_ts,
+                                     all_zero ? (uint8_t)pcm_v2::kFlagSilence : (uint8_t)0,
+                                     (uint16_t)kFrameBytes);
+                std::memcpy(f->data() + pcm_v2::kHeaderSize, self->_pcm_fallback_carry.data(), kFrameBytes);
+                self->_fb_seq++;
+                self->_fb_ts += (uint32_t)kFrames;
+                self->_pcm_fallback_carry.erase(self->_pcm_fallback_carry.begin(),
+                                                self->_pcm_fallback_carry.begin() + kFrameBytes);
+                fallback_frames.push_back(std::move(f));
+            }
+        }
+
+        for (auto& [peer, info] : self->_playing_peer_list) {
+            if (!info->playing) {
+                continue;
+            }
+            if (info->proto_version >= 2) {
+                if ((!is_opus && info->codec == 0) || (is_opus && info->codec == 1)) {
+                    self->send_v2_frame_to_peer(info, frame_copy);
+                } else if (info->codec == 0) {
+                    for (const auto& ff : fallback_frames) {
+                        self->send_v2_frame_to_peer(info, ff);
+                    }
+                }
+            } else if (pcm_copy) {
+                // Old phone (v1): bare PCM split into 1464 B datagrams.
+                self->send_udp_chunks_to_peer(info, pcm_copy);
+            }
+        }
+    });
+}
+
+std::string network_manager::get_codec_notice() const
+{
+    std::lock_guard<std::mutex> lock(_notice_mutex);
+    return _codec_notice;
+}
+
+uint32_t network_manager::get_peer_stats(int which) const
+{
+    if (which < 0 || which > 5) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(_notice_mutex);
+    return _peer_stats_cache[which];
+}
+
+void network_manager::update_drift_feedback(const uint32_t stats[6])
+{
+    if (!_drift_control_enabled.load(std::memory_order_acquire)) {
+        return; // capture framer has no variable-rate resampler in this server run
+    }
+    // New v2 phones send: [0] buffered_tenths_ms, [5] jitter target ms. Old phones leave [5]=0,
+    // which disables drift control (and keeps the old [0] meaning untouched).
+    const int target_ms = (int)stats[5];
+    if (target_ms < 5 || target_ms > 80) {
+        return;
+    }
+    const double buffered_ms = (double)stats[0] / 10.0;
+    const double err = buffered_ms - (double)target_ms;
+    int drift = _drift_ppm.load(std::memory_order_relaxed);
+    const int before = drift;
+    if (err > 1.5) {
+        drift += (int)std::clamp(err * 2.0, 1.0, 12.0);
+    } else if (err < -1.5) {
+        drift += (int)std::clamp(err * 2.0, -12.0, -1.0);
+    }
+    drift = std::clamp(drift, -300, 300);
+    if (drift != before) {
+        _drift_ppm.store(drift, std::memory_order_relaxed);
+        spdlog::debug("{} buffered={:.1f}ms target={}ms -> drift_ppm={}", __func__, buffered_ms,
+                      target_ms, drift);
     }
 }
 

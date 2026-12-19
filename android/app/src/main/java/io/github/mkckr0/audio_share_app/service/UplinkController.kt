@@ -112,6 +112,21 @@ object UplinkController {
 
     fun lane(source: Source): Lane = lanes.getValue(source)
 
+    /**
+     * Marks a lane as waiting for RECORD_AUDIO when the permission request itself was denied,
+     * before the controller was asked to start anything. Main thread only (Compose state). No
+     * service is touched: the caller requests the permission before starting the foreground
+     * service, so nothing was begun for this request.
+     */
+    fun markPermissionDenied(source: Source) {
+        val state = lane(source)
+        if (state.isRunning) {
+            return
+        }
+        state.state = State.NO_PERMISSION
+        state.detail = "permission"
+    }
+
     /** "Sending" if any lane runs; used by the foreground service and swipe-away decisions. */
     val isRunning: Boolean get() = lanes.values.any { it.isRunning }
 
@@ -152,6 +167,34 @@ object UplinkController {
 
     /** Guards ownClient's check+create: both lanes starting at once would each open one and the second overwrites (leaks) the first. */
     private val ownClientLock = Mutex()
+
+    /**
+     * Per-lane teardown chain. `stop()` / `finish()` tear an old uplink down asynchronously (stop
+     * the sender, send CMD_UPLINK_STOP, release the projection), while a new start for the same
+     * lane must wait for that to finish before it opens the record or asks for a new uplink id.
+     * Without the chain a quick off→on (or retry right after a failure) let the old
+     * CMD_UPLINK_STOP run after the new CMD_UPLINK_START on the shared borrowed connection and
+     * close the fresh lane — the new sender then failed with "link lost" within a few frames.
+     */
+    private val teardownDone =
+        java.util.concurrent.ConcurrentHashMap<Source, java.util.concurrent.CompletableFuture<Unit>>()
+
+    /** Runs [block] after any teardown already queued for [source], on IO, exactly once. */
+    private fun launchTeardown(source: Source, block: suspend () -> Unit) {
+        val next = java.util.concurrent.CompletableFuture<Unit>()
+        val previous = teardownDone.put(source, next)
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                previous?.let { runCatching { it.get() } }
+                block()
+            } catch (t: Throwable) {
+                Log.w(TAG, "lane teardown $source failed: ${t.javaClass.simpleName}: ${t.message}")
+            } finally {
+                next.complete(Unit)
+                teardownDone.remove(source, next)
+            }
+        }
+    }
 
     /**
      * Called by whoever holds the NetClient (currently AudioPlayer's callback). The uplink never owns
@@ -220,6 +263,21 @@ object UplinkController {
             return true
         }
         val appContext = context.applicationContext
+        // Needed by finish()/detachLanesOn() to restore the muted speaker even when no UI page
+        // (which also calls rememberContext) is alive.
+        rememberContext(appContext)
+
+        // AudioPlaybackCapture only exists from Android 10 (API 29). Before this guard the user on
+        // Android 7-9 was shown the MediaProjection consent dialog (that API exists there for
+        // screen capture) and only afterwards got "needs Android 10" — an unnecessary permission
+        // prompt for a lane that can never work. Reject before the token is touched; the UI maps
+        // detail "needs Android 10" to the dedicated message.
+        if (source == Source.PLAYBACK && !PlaybackCapture.isSupported()) {
+            runCatching { projection?.stop() }
+            state.state = State.BUSY
+            state.detail = "needs Android 10"
+            return false
+        }
 
         // Both lanes need RECORD_AUDIO: obviously the mic lane, and AudioPlaybackCapture lists it as
         // a prerequisite too — without it startRecording throws SecurityException, which would be
@@ -228,6 +286,14 @@ object UplinkController {
             runCatching { projection?.stop() }
             state.state = State.NO_PERMISSION
             state.detail = "permission"
+            // prepareProjection() may have started the projection-type foreground service for the
+            // token before this check. Nothing is capturing, so stop it (or drop the projection
+            // type if the mic lane is running) instead of leaving a dangling notification.
+            if (!isRunning) {
+                UplinkService.stop(appContext)
+            } else {
+                refreshForegroundTypes()
+            }
             onNeedPermission()
             return false
         }
@@ -289,9 +355,23 @@ object UplinkController {
         }
 
         s.launch {
+            // Wait for any stop/failure teardown of this lane from just before this start: its
+            // sender stop, CMD_UPLINK_STOP and projection release must finish first, or the old
+            // stop command would close the lane this start is about to open on the same borrowed
+            // connection. Runs on IO; a no-op when nothing was pending.
+            teardownDone[source]?.let { runCatching { it.get() } }
             // Held until either the sender owns it or we give up, so no path can leak the record.
             var opened: android.media.AudioRecord? = null
             try {
+                // A microphone/projection foreground service is what keeps capture alive
+                // with the screen off. If the ROM rejected the typed startForeground (or the
+                // background start), fail visibly instead of reporting RUNNING and being silenced
+                // later.
+                val fgReady = withContext(Dispatchers.IO) { UplinkService.awaitForeground() }
+                if (!fgReady) {
+                    finish(source, State.FAILED, "foreground service not ready", expected = session)
+                    return@launch
+                }
                 // Borrow the playback connection when there is one; otherwise open a control-only
                 // connection of our own, so sending works without receiving first.
                 val client = net ?: ensureOwnClient(appContext)
@@ -378,6 +458,11 @@ object UplinkController {
                     record = record,
                     channels = channels,
                     sender = packetSender,
+                    v2 = client.negotiatedV2,
+                    codec = if (client.negotiatedV2) client.negotiatedCodec else 0,
+                    frameMsX10 = if (!client.negotiatedV2) 100
+                    else if (client.negotiatedCodec == 1) 100
+                    else if (channels == 1) 100 else 75,
                     onStats = { sent, dropped, queued ->
                         // Fired from the sender thread; Compose state must be written on main.
                         s.launch(Dispatchers.Main) {
@@ -388,17 +473,27 @@ object UplinkController {
                     },
                     onStopped = {
                         // The sender gave up (link gone). Flip the switch off instead of leaving it
-                        // on while no packet can leave. The sender thread is already unwinding, so
-                        // finish() must not join it again.
+                        // on while no packet can leave. The sender thread already released the
+                        // record/encoder/queue, so finish() must not call sender.stop() again.
                         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                             finish(source, State.FAILED, "link lost", alreadyStopped = true, expected = session)
+                        }
+                    },
+                    onFailed = { reason ->
+                        // Capture-side failure (startRecording threw, read failed). The sender
+                        // already tore down its resources, so finish() skips sender.stop().
+                        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                            finish(source, State.FAILED, reason, alreadyStopped = true, expected = session)
                         }
                     },
                     onRoutedDevice = { name ->
                         // Only the mic lane's device name means anything to the user; the playback
                         // lane routes to a remote mix, and showing it as an "input device" misleads.
                         if (source == Source.MIC) {
-                            s.launch(Dispatchers.Main) { state.inputDevice = name }
+                            s.launch(Dispatchers.Main) {
+                                state.inputDevice = name
+                                state.warning = micWarning(appContext)
+                            }
                         }
                     },
                 )
@@ -420,7 +515,7 @@ object UplinkController {
                     state.state = State.RUNNING
                     state.detail = ""
                     state.warning = if (source == Source.MIC) {
-                        MicCapture.deviceWarningRes?.let { appContext.getString(it) }
+                        micWarning(appContext)
                     } else {
                         null
                     }
@@ -515,16 +610,19 @@ object UplinkController {
         val session = sessions.remove(source)
 
         // Everything that can block goes to IO: stop() is called from a switch on the main thread,
-        // and UplinkSender.stop() joins two threads with 500 ms timeouts.
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            session?.sender?.stop()
-            session?.client?.let { client ->
-                runCatching { client.stopUplink(source.wire) }
+        // and UplinkSender.stop() joins two threads with 500 ms timeouts. Tracked in [teardownDone]
+        // so a start that follows immediately waits for the old lane to be closed first.
+        if (session != null) {
+            launchTeardown(source) {
+                session.sender?.stop()
+                session.client?.let { client ->
+                    runCatching { client.stopUplink(source.wire) }
+                }
+                // The projection token is owned by the controller and released here: tab switches
+                // skip HomeScreen's cleanup, and page-only release would leave "casting" on and
+                // deny the next capture a fresh token.
+                releaseProjection(session)
             }
-            // The projection token is owned by the controller and released here: tab switches skip
-            // HomeScreen's cleanup, and page-only release would leave "casting" on and deny the next
-            // capture a fresh token.
-            releaseProjection(session)
         }
         session?.scope?.cancel()
 
@@ -641,11 +739,19 @@ object UplinkController {
             session?.sender?.stop()
         }
         session?.client?.let { client ->
-            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            // Tracked like stop(): a restart right after a failure must not race this stop command
+            // against its own CMD_UPLINK_START on the shared connection.
+            launchTeardown(source) {
                 runCatching { client.stopUplink(source.wire) }
             }
         }
         releaseProjection(session)
+        // Restore the phone speaker as soon as the capture is down, before the final state
+        // becomes visible: a new lane started right after seeing that state then cannot have its
+        // fresh mute undone by this late old-session teardown.
+        if (source == Source.PLAYBACK) {
+            appContextRef?.let { PlaybackCapture.SpeakerMute.restore(it) }
+        }
         val state = lane(source)
         // Compose state must be written on main; this runs on the lane's IO scope.
         withContext(Dispatchers.Main) {
@@ -659,11 +765,6 @@ object UplinkController {
         // cancelling first would throw CancellationException out of withContext(Main) above, so the
         // failure reason never reaches the UI (stuck on "starting").
         session?.scope?.cancel()
-        // Restore the phone speaker when the playback lane finishes — here, not only in stop():
-        // failure paths (PC refusal, capture failed to open) must restore too, or the phone stays muted.
-        if (source == Source.PLAYBACK) {
-            appContextRef?.let { PlaybackCapture.SpeakerMute.restore(it) }
-        }
         persist()
         // Nothing is capturing on this lane any more, so the foreground service has no reason to
         // stay unless the other lane is still running.
@@ -693,6 +794,16 @@ object UplinkController {
         }
     }
 
+    /**
+     * The mic lane's non-fatal warning: on the injection mix (Android 12/13 echo, see
+     * [MicCapture.readRoutedDevice]) wins over the missing-headset hint.
+     */
+    private fun micWarning(context: Context): String? = when {
+        MicCapture.routedToMix ->
+            context.getString(io.github.mkckr0.audio_share_app.R.string.send_warning_mix_echo)
+        else -> MicCapture.deviceWarningRes?.let { context.getString(it) }
+    }
+
     /** Keeps an application context for persistence (used only for DataStore writes). */
     private var appContextRef: Context? = null
 
@@ -708,6 +819,8 @@ object UplinkController {
     private fun uplinkRefusalText(context: Context, code: Int): String = when {
         code == 0 -> context.getString(io.github.mkckr0.audio_share_app.R.string.send_state_need_connection)
         code == -1 -> context.getString(io.github.mkckr0.audio_share_app.R.string.send_state_need_connection)
+        // -2: the PC did not answer the uplink request within the start timeout.
+        code == -2 -> context.getString(io.github.mkckr0.audio_share_app.R.string.label_timeout)
         else -> {
             // Codes arrive as -reason - 1.
             val reason = -code - 1

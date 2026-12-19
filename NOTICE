@@ -9,12 +9,37 @@ licence is kept in desktop/LICENSE.audio-share.
 
 Design references (no code copied):
 
-* VirtuMic (https://github.com/mc-playground/VirtuMic), MIT — wireless-ADB
-  pairing flow and shell-identity injection.
-* Shellom, MIT — privilege/injection channel selection.
+* VirtuMic (https://gitlab.com/IndiDevs/VirtuMic, GitHub mirror
+  https://github.com/IndiTheo/VirtuMic), MIT — wireless-ADB pairing flow and
+  shell-identity injection.
+* Shellom (https://github.com/IndiTheo/Shellom), MIT —
+  privilege/injection channel selection.
+
+Desktop third-party libraries (built with vcpkg, linked statically into
+audiodrop.exe):
+
+* Opus 1.6.1 (https://github.com/xiph/opus), BSD-3-Clause — Opus codec.
+* SoX Resampler Library 0.1.3 (https://github.com/chirlu/soxr),
+  LGPL-2.1-or-later — rate conversion and closed-loop drift correction.
+  Source and relinking details: desktop/installer/bundle/THIRD-PARTY-NOTICES.txt.
+* Asio 1.38.2 — Boost Software License 1.0
+* protobuf 7.36.2 / libprotobuf 36.2.0 — BSD-3-Clause
+* spdlog 1.17.0 — MIT
+* fmt 12.2.1 — MIT
+* WIL 1.0.260126.7 — MIT
+* Dear ImGui 1.93.1 — MIT
+* abseil-cpp 20260107.1 — Apache-2.0
+* utf8-range 7.36.2 — MIT
+
+The Windows installer and portable bundle ship LICENSE.txt and
+THIRD-PARTY-NOTICES.txt (full Opus BSD-3 text, the libsoxr copyright notice,
+the LGPL-2.1 text and a source/relinking statement).
 
 Runtime dependencies (Android):
 
+* Opus 1.6.1 (BSD-3-Clause) bundled in libaudiodrop_opus.so.
+* HiddenApiBypass 6.1 (https://github.com/LSPosed/AndroidHiddenApiBypass),
+  Apache-2.0 — non-SDK interface exemption for audio-policy injection.
 * Shizuku API (https://github.com/RikkaApps/Shizuku-API), MIT — optional shell
   identity.
 * Kadb (https://github.com/flyfishxu/Kadb), Apache-2.0 — wireless ADB pairing.
@@ -23,7 +48,6 @@ Runtime dependencies (Android):
 Android runtime libraries from Google Maven / Maven Central: AndroidX, Jetpack
 Compose and Media3 (Apache-2.0), the Kotlin standard library and coroutines
 (Apache-2.0), Ktor (Apache-2.0), and protobuf-kotlin-lite (BSD-3-Clause). See
-those projects for the full notices.
-
-Desktop dependencies, linked statically via vcpkg: asio, spdlog, fmt, protobuf,
-wil, imgui. See those projects for their licences.
+those projects for the full notices. Each APK carries
+assets/third_party_licenses.txt (also shown in the app under Settings → About
+→ Licences).

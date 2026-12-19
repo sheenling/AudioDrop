@@ -39,6 +39,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,6 +54,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.Player
 import androidx.media3.session.SessionCommand
 import io.github.mkckr0.audio_share_app.R
+import io.github.mkckr0.audio_share_app.audio.MicCapture
+import io.github.mkckr0.audio_share_app.audio.PlaybackCapture
 import io.github.mkckr0.audio_share_app.inject.InjectRuntime
 import io.github.mkckr0.audio_share_app.model.AudioMode
 import io.github.mkckr0.audio_share_app.model.InjectionPrefs
@@ -70,18 +73,6 @@ fun HomeScreen(viewModel: HomeScreenViewModel = viewModel()) {
     val scope = rememberCoroutineScope()
     val prefs = remember { InjectionPrefs(context) }
 
-    // The uplink needs RECORD_AUDIO. Request it only when the switch is turned on, and the Activity is
-    // necessarily visible then — a microphone foreground service is a while-in-use permission; a
-    // background start throws SecurityException.
-    val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            // Only the microphone lane needs this permission; the output lane asked for
-            // MediaProjection instead.
-            UplinkController.start(context, UplinkController.Source.MIC)
-        }
-    }
     LifecycleStartEffect(Unit) {
         UplinkController.rememberContext(context)
         onStopOrDispose { }
@@ -397,9 +388,7 @@ fun HomeScreen(viewModel: HomeScreenViewModel = viewModel()) {
 
                 // Send (phone → PC). Layout identical to the card above: name left, master switch right.
                 // Master = any lane sending; opening starts the last-chosen lane, closing stops both.
-                SendCard(onNeedPermission = {
-                    permissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
-                })
+                SendCard()
 
                 CardBox {
                     CardTitle(context.getString(R.string.section_log))
@@ -480,8 +469,10 @@ fun HomeScreen(viewModel: HomeScreenViewModel = viewModel()) {
  * sub-switches: mic only, speaker only, or both. Each lane's permission is requested the first time
  * that lane is enabled.
  */
+private const val BOTH_START = "both"
+
 @Composable
-private fun SendCard(onNeedPermission: () -> Unit) {
+private fun SendCard() {
     val context = LocalContext.current
 
     val micLane = UplinkController.lane(UplinkController.Source.MIC)
@@ -505,9 +496,51 @@ private fun SendCard(onNeedPermission: () -> Unit) {
     val projectionManager = remember {
         context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
     }
-    var waitingForProjection by remember { mutableStateOf(false) }
+    // Saved across configuration changes: the projection consent dialog rotates the activity, and
+    // losing this flag made the grant result resume nothing.
+    var waitingForProjection by rememberSaveable { mutableStateOf(false) }
     // The grant callback must be able to launch coroutines: waiting for the foreground service suspends, and the callback itself runs on main.
     val projectionScope = rememberCoroutineScope()
+    // RECORD_AUDIO is required by BOTH sending lanes (AudioPlaybackCapture needs it too). Ask for
+    // it BEFORE the screen-capture consent, and remember which control was tapped, so the grant
+    // resumes that lane instead of always starting the microphone lane. Saved across configuration
+    // changes for the same reason as waitingForProjection.
+    var pendingStart by rememberSaveable { mutableStateOf<String?>(null) }
+    var requestProjectionAfterPermission by rememberSaveable { mutableStateOf(false) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = pendingStart
+        pendingStart = null
+        if (pending == null) {
+            return@rememberLauncherForActivityResult
+        }
+        val wantsMic = pending == UplinkController.Source.MIC.name || pending == BOTH_START
+        val wantsProjection = pending == UplinkController.Source.PLAYBACK.name || pending == BOTH_START
+        if (!granted) {
+            // Surface the missing permission on the tapped control instead of staying silently idle.
+            if (wantsMic) UplinkController.markPermissionDenied(UplinkController.Source.MIC)
+            if (wantsProjection) UplinkController.markPermissionDenied(UplinkController.Source.PLAYBACK)
+            return@rememberLauncherForActivityResult
+        }
+        if (wantsMic) {
+            UplinkController.start(context, UplinkController.Source.MIC)
+        }
+        // The speaker lane needs the system screen-capture consent dialog next; a state flag makes
+        // the recomposition after the permission callback run the projection launcher.
+        if (wantsProjection) {
+            requestProjectionAfterPermission = true
+        }
+    }
+
+    /** Starts the RECORD_AUDIO request for one pending control ([pendingStart] key); no-op while one is up. */
+    fun requestRecordPermissionFor(key: String) {
+        if (pendingStart == null) {
+            pendingStart = key
+            permissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
     val projectionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -544,7 +577,7 @@ private fun SendCard(onNeedPermission: () -> Unit) {
                             context,
                             UplinkController.Source.PLAYBACK,
                             projection,
-                            onNeedPermission = onNeedPermission,
+                            onNeedPermission = { requestRecordPermissionFor(UplinkController.Source.PLAYBACK.name) },
                         )
                     } else {
                         // Nobody wants this grant anymore (speaker toggled off during the dialog): release now, do not leave the indicator up.
@@ -557,7 +590,7 @@ private fun SendCard(onNeedPermission: () -> Unit) {
                     UplinkController.start(
                         context,
                         UplinkController.Source.PLAYBACK,
-                        onNeedPermission = onNeedPermission,
+                        onNeedPermission = { requestRecordPermissionFor(UplinkController.Source.PLAYBACK.name) },
                     )
                 }
             }
@@ -568,8 +601,20 @@ private fun SendCard(onNeedPermission: () -> Unit) {
             UplinkController.start(
                 context,
                 UplinkController.Source.PLAYBACK,
-                onNeedPermission = onNeedPermission,
+                onNeedPermission = { requestRecordPermissionFor(UplinkController.Source.PLAYBACK.name) },
             )
+        }
+    }
+
+    // Resume the speaker lane's screen-capture consent after RECORD_AUDIO was just granted.
+    androidx.compose.runtime.LaunchedEffect(requestProjectionAfterPermission) {
+        if (!requestProjectionAfterPermission) return@LaunchedEffect
+        requestProjectionAfterPermission = false
+        if (PlaybackCapture.isSupported() && projectionManager != null) {
+            waitingForProjection = true
+            projectionLauncher.launch(projectionManager.createScreenCaptureIntent())
+        } else {
+            UplinkController.start(context, UplinkController.Source.PLAYBACK)
         }
     }
 
@@ -582,17 +627,35 @@ private fun SendCard(onNeedPermission: () -> Unit) {
         UplinkController.stop(context, UplinkController.Source.PLAYBACK)
     }
 
-    /** Opens one lane; the speaker lane without a projection token triggers the grant dialog first and continues in the callback. */
+    /** Opens one lane; a missing RECORD_AUDIO is requested first, then the lane (or its projection dialog) resumes. */
     fun startLane(source: UplinkController.Source) {
         lastSource = source
         prefs.lastUplinkSource = source.name
+        if (!MicCapture.hasPermission(context)) {
+            requestRecordPermissionFor(source.name)
+            return
+        }
         when (source) {
             UplinkController.Source.MIC ->
-                UplinkController.start(context, source, onNeedPermission = onNeedPermission)
+                UplinkController.start(
+                    context,
+                    source,
+                    onNeedPermission = { requestRecordPermissionFor(UplinkController.Source.MIC.name) },
+                )
 
             UplinkController.Source.PLAYBACK -> {
-                // No token caching: re-authorize per session, else Android 14+ hands back a dead token.
-                if (projectionManager != null) {
+                // AudioPlaybackCapture is Android 10+ only. Below that, MediaProjection still exists
+                // for screen capture — asking for that consent just to fail afterwards is a dead
+                // permission prompt, so go straight to the controller, which reports "needs
+                // Android 10" for the speaker lane without touching a projection token.
+                if (!PlaybackCapture.isSupported()) {
+                    UplinkController.start(
+                        context,
+                        source,
+                        onNeedPermission = { requestRecordPermissionFor(UplinkController.Source.PLAYBACK.name) },
+                    )
+                } else if (projectionManager != null) {
+                    // No token caching: re-authorize per session, else Android 14+ hands back a dead token.
                     waitingForProjection = true
                     projectionLauncher.launch(projectionManager.createScreenCaptureIntent())
                 } else {
@@ -612,8 +675,12 @@ private fun SendCard(onNeedPermission: () -> Unit) {
         startLane(source)
     }
 
-    /** Sends both. Mic starts immediately; the speaker goes through the grant dialog — if denied, the mic keeps running, nothing wasted. */
+    /** Sends both. The mic starts immediately; the speaker goes through the grant dialog — if denied, the mic keeps running, nothing wasted. */
     fun startBoth() {
+        if (!MicCapture.hasPermission(context)) {
+            requestRecordPermissionFor(BOTH_START)
+            return
+        }
         startLane(UplinkController.Source.MIC)
         startLane(UplinkController.Source.PLAYBACK)
     }
@@ -633,7 +700,10 @@ private fun SendCard(onNeedPermission: () -> Unit) {
         // Same layout as the receive card above: one chip row. Mic and speaker can be chosen singly or
         // as "send both" — mirroring the receive card's speaker+inject, so the two cards are symmetric.
         // Each chip is a toggle: lit = that lane runs, tap again to close (that lane stops; the other
-        // is unaffected).
+        // is unaffected). The speaker lane needs AudioPlaybackCapture (Android 10+): on Android
+        // 7-9 those two chips are greyed out with the reason spelled out below, instead of letting
+        // the tap reach a lane that can never start.
+        val speakerSupported = PlaybackCapture.isSupported()
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ChoiceChip(
                 text = context.getString(R.string.sending_lane_mic),
@@ -649,6 +719,7 @@ private fun SendCard(onNeedPermission: () -> Unit) {
             ChoiceChip(
                 text = context.getString(R.string.sending_lane_playback),
                 selected = outLane.isRunning && !micLane.isRunning,
+                enabled = speakerSupported,
                 onClick = {
                     if (outLane.isRunning && !micLane.isRunning) {
                         stopPlaybackLane()
@@ -660,7 +731,15 @@ private fun SendCard(onNeedPermission: () -> Unit) {
             ChoiceChip(
                 text = context.getString(R.string.sending_both),
                 selected = micLane.isRunning && outLane.isRunning,
+                enabled = speakerSupported,
                 onClick = { if (micLane.isRunning && outLane.isRunning) stopAllLanes() else startBoth() },
+            )
+        }
+
+        if (!speakerSupported) {
+            Hint(
+                text = context.getString(R.string.send_state_needs_q),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
 

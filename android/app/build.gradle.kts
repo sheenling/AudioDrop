@@ -36,8 +36,8 @@ android {
         // Shizuku's api aar declares minSdk 24; injection itself needs Android 12 (see InjectRuntime).
         minSdk = 24
         targetSdk = 35
-        versionCode = 3016
-        versionName = "0.1.1"
+        versionCode = 3017
+        versionName = "0.2.0"
         base.archivesName = "${rootProject.name}-$versionName"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -150,6 +150,11 @@ dependencies {
     // Self-service wireless ADB: pairing (SPAKE2 + TLS 1.3) and a shell, all inside the app,
     // so injection no longer needs a PC. Conscrypt supplies the TLS 1.3 PSK socket.
     implementation(libs.kadb.android)
+    // Already present at runtime as kadb-android's transitive dependency; declared explicitly so
+    // Injector can call HiddenApiBypass (lifts non-SDK restrictions for audio-policy injection on
+    // stock Android 12-16 phones, where the legacy VMRuntime reflection is itself blocked).
+    // Pure Java (Apache-2.0), no native code; kept intact by proguard-rules.pro.
+    implementation(libs.hiddenapibypass)
     implementation(libs.conscrypt.android)
     // Shizuku route: official Rikka lib. `Shizuku.newProcess` runs a command as shell, which is the
     // same thing `am instrument` needs — no wireless debugging, no root.

@@ -29,7 +29,20 @@ message AudioFormat
       ENCODING_PCM_32BIT = 5;
    }
 
+	enum Codec {
+		CODEC_PCM = 0;
+		CODEC_OPUS = 1;
+	}
+
 	Encoding encoding = 1;
 	int32 channels = 2;
 	int32 sample_rate = 3;
+	// ---- v2 (0.2.0) additions. Old fields 1-3 keep their meaning so a v1 reader still parses.
+	int32 proto_version = 4;    // 0/1 = v1, 2 = v2
+	Codec codec = 5;            // 0 = PCM, 1 = Opus
+	int32 frame_ms_x10 = 6;     // 75 = 7.5 ms, 50 = 5 ms, 100 = 10 ms
+	int32 opus_bitrate = 7;     // downlink stereo default 160000; uplink mono 32000-48000
+	int32 capabilities = 8;     // bit0 PCM, bit1 OPUS_DECODE, bit2 OPUS_ENCODE, bit3 TCP_DOWNLINK, bit4 STATS, bit5 FEC
+	int32 downlink_tcp_port = 9; // PC's port+1; 0 = unsupported
+	int32 uplink_port = 10;     // PC's port+2
 }

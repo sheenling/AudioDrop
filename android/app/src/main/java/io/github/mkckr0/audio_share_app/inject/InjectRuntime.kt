@@ -279,10 +279,10 @@ object InjectRuntime {
      *
      * @return false when no longer injecting (the caller should give up this swap).
      */
-    fun swapTrack(newTrack: AudioTrack, newStop: () -> Unit): Boolean {
+    fun swapTrack(newTrack: AudioTrack, newStop: () -> Unit): Boolean = synchronized(lifecycleLock) {
         if (!running || stopRequested) {
-            runCatching { newTrack.stop() }
-            runCatching { newTrack.release() }
+            // The caller still owns the fresh session and must unregister it (which also releases
+            // newTrack, never attached): do not release it here or it would be released twice.
             return false
         }
         val old = track
@@ -293,8 +293,15 @@ object InjectRuntime {
             retired.add(old)
         }
         Log.i(TAG, "track swapped (retake); old queued for release by the writer")
-        return true
+        true
     }
+
+    /**
+     * Serialises [swapTrack] against [attach]/[detach]'s track release, so a retake cannot enqueue
+     * an old track for release after detach already drained [retired]. The writer itself never
+     * takes this lock; detach joins it before acquiring it, so there is no lock inversion.
+     */
+    private val lifecycleLock = Any()
 
     /**
      * Retired tracks waiting for the writer to release them; see [swapTrack] — only the writer can
@@ -327,14 +334,17 @@ object InjectRuntime {
             !w.isAlive
         }.getOrDefault(false)
         if (stopped) {
-            track?.let {
-                runCatching { it.stop() }
-                runCatching { it.release() }
+            synchronized(lifecycleLock) {
+                track?.let {
+                    runCatching { it.stop() }
+                    runCatching { it.release() }
+                }
+                track = null
+                // The writer has exited; nobody else will release retired tracks — reclaim here or
+                // leak AudioTracks (the per-process track count is limited; a few leaks kill future
+                // injections).
+                releaseRetiredTracks()
             }
-            track = null
-            // The writer has exited; nobody else will release retired tracks — reclaim here or leak
-            // AudioTracks (the per-process track count is limited; a few leaks kill future injections).
-            releaseRetiredTracks()
         } else {
             // Worst case: write() stuck in the driver. Better to let the writer release on exit than
             // race it with a concurrent release that crashes the process.
@@ -400,6 +410,33 @@ object InjectRuntime {
                 recycle(buf)
             }
         }
+        finishFeed(out)
+    }
+
+    /**
+     * v2 fast entry: the sink thread already has a 16-bit stereo PCM frame in a ByteArray.
+     * When the injection mix is 16-bit stereo at gain 1 this is a single arraycopy; otherwise it
+     * wraps the slice and reuses the general conversion path.
+     */
+    fun feed(data: ByteArray, offset: Int, length: Int) {
+        if (track == null || !running || length <= 0) {
+            return
+        }
+        if (encoding == AudioFormat.ENCODING_PCM_16BIT && channels == 2 && gain == 1f) {
+            val size = length / 4 * 4
+            if (size <= 0) {
+                return
+            }
+            val out = obtain(size)
+            System.arraycopy(data, offset, out, 0, size)
+            finishFeed(out)
+        } else {
+            feed(ByteBuffer.wrap(data, offset, length))
+        }
+    }
+
+    /** DSP mic / resample / stats / bounded queue: shared tail of both feed entry points. */
+    private fun finishFeed(out: ByteArray) {
         // Audio page → mic: denoise / mono / AGC / reverb. No-op when every switch is off.
         if (Dsp.mic.active) {
             Dsp.mic.process(out, out.size / 4)
@@ -538,6 +575,9 @@ object InjectRuntime {
         // field. If a stuck write outlives detach's wait, the caller may have re-attached and
         // overwritten the field — releasing by field would break the brand-new channel.
         var owned: AudioTrack? = null
+        // True from the first timed-out poll until real audio arrives again. One underrun is
+        // counted per idle transition (every timed-out poll used to count, ~20/s while idle).
+        var starving = false
         while (running) {
             // Between packets is the only moment a retired track can be released safely: no write in flight.
             releaseRetiredTracks()
@@ -546,16 +586,29 @@ object InjectRuntime {
             val track = this.track ?: break
             owned = track
             // Wait up to STARVE_TIMEOUT_MS for a chunk before declaring a stall; the old poll(10)
-            // treated every network jitter gap as silence (see STARVE_TIMEOUT_MS).
+            // treated every network jitter gap as silence (see STARVE_TIMEOUT_MS). While already
+            // starving, check without waiting so the dither below is written back-to-back, paced
+            // only by the blocking write: one 10 ms chunk per 40 ms poll left 30 ms holes, which
+            // WeChat/QQ can read as a broken microphone.
             val item = try {
-                queue.poll(STARVE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                if (starving) {
+                    queue.poll()
+                } else {
+                    queue.poll(STARVE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                }
             } catch (_: InterruptedException) {
                 break
             }
             if (item == null) {
-                underruns++
-                state = if (bytesFed > 0) State.READY else State.WAITING
-                // On stall insert exactly one silence chunk: audio reconnects immediately without accumulating delay.
+                if (!starving) {
+                    starving = true
+                    underruns++
+                    state = if (bytesFed > 0) State.READY else State.WAITING
+                }
+                // Keep the track continuously fed with dither while the queue is empty (see the
+                // class comment: an all-zero capture is "microphone broken" to WeChat). Each
+                // chunk is 10 ms and the blocking write paces the loop to the audio clock; the
+                // next round picks up real audio as soon as it is queued.
                 var offset = 0
                 while (offset < silence.size && running) {
                     val n = runCatching {
@@ -572,6 +625,7 @@ object InjectRuntime {
                 }
                 continue
             }
+            starving = false
             var offset = 0
             while (offset < item.size && running) {
                 val n = runCatching {
@@ -594,6 +648,9 @@ object InjectRuntime {
         if (!running) {
             val t = owned
             if (t != null) {
+                // A concurrent retake swap may have queued this same track in [retired] before we
+                // saw running=false; releasing it twice is a native double free.
+                retired.remove(t)
                 runCatching { t.stop() }
                 runCatching { t.release() }
                 Log.i(TAG, "track released by writer")

@@ -166,7 +166,7 @@ class InjectInstrumentation : Instrumentation() {
             return
         }
         InjectRuntime.stopRequested = false
-        if (!InjectRuntime.attach(track) { session.unregister(targetContext) }) {
+        if (!InjectRuntime.attach(track) { session.unregisterPolicy(targetContext) }) {
             // attach() bails out when the stream format cannot be fed to the mix (48 kHz only).
             session.unregister(targetContext)
             return
@@ -281,13 +281,17 @@ class InjectInstrumentation : Instrumentation() {
                 continue
             }
             // Swap to the new track before unregistering the old policy — no gap, the target hears continuous audio.
-            if (!InjectRuntime.swapTrack(freshTrack) { fresh.unregister(context) }) {
+            // The teardown action must be policy-only: InjectRuntime owns every attached track and
+            // releases it on the writer thread (the old track is queued in its `retired` list).
+            if (!InjectRuntime.swapTrack(freshTrack) { fresh.unregisterPolicy(context) }) {
                 fresh.unregister(context)
                 return
             }
             val old = currentSession
             currentSession = fresh
-            old?.unregister(context)
+            // Policy only: the old track was just queued in InjectRuntime.retired for the writer to
+            // release; releasing it here from `inject-retake` would race the writer's write().
+            old?.unregisterPolicy(context)
             log("retake $retakes done; policy now live for $uids")
         }
     }

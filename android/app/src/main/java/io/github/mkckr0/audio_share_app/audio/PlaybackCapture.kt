@@ -134,15 +134,27 @@ object PlaybackCapture {
     }
 
     /**
-     * Mutes the phone's own speaker while capturing playback. PlaybackCapture grabs the mix before
-     * volume is applied, so without this the phone keeps playing — the user hears both devices.
-     * Sets STREAM_MUSIC to 0, saves the old value and restores it on stop (ringer/alarms untouched).
-     * Failures never affect capture: muting is a UX nicety, and some ROMs reject external volume
-     * changes — better the phone keeps sounding than the uplink dies.
+     * Keeps the phone's own speaker quiet while capturing playback. PlaybackCapture grabs the mix
+     * BEFORE volume is applied, so without muting the phone keeps playing too — the user hears
+     * both devices. Sets STREAM_MUSIC to 0, saves the old value and restores it on stop
+     * (ringer/alarms untouched). Failures never affect capture: muting is a UX nicety, and some
+     * ROMs reject external volume changes — better the phone keeps sounding than the uplink dies.
+     *
+     * Real-device safeguards:
+     * - The saved volume is written to SharedPreferences BEFORE muting, and [recover] repairs a
+     *   volume left at 0 when the process was killed while sending.
+     * - Restore never overwrites a volume the user changed during the session (only restores when
+     *   the stream is still at 0).
+     * - While the app itself is audibly playing the downlink through the phone speaker
+     *   ([setDownlinkActive]), muting yields: the system STREAM_MUSIC volume is global and would
+     *   otherwise silence our own received audio. It re-applies when the downlink stops.
      */
     object SpeakerMute {
 
         private const val TAG = "PlaybackCapture.Mute"
+        private const val PREFS = "audiodrop_speaker_mute"
+        private const val KEY_MUTED = "muted"
+        private const val KEY_SAVED = "saved_volume"
 
         /** Whether we did the muting; only then may restore run, so user-set volume is not clobbered. */
         @Volatile
@@ -152,9 +164,70 @@ object PlaybackCapture {
         @Volatile
         private var savedVolume = -1
 
-        /** Mutes the phone speaker. Idempotent: returns immediately if already muted. */
+        /** True while the downlink is audibly using the phone speaker. */
+        @Volatile
+        private var downlinkActive = false
+
+        /** True while the playback uplink lane is capturing and wants the phone quiet. */
+        @Volatile
+        private var laneWantsMute = false
+
+        /** Mutes the phone speaker unless the downlink is using it. Idempotent. */
+        @Synchronized
         fun mute(context: Context) {
+            laneWantsMute = true
+            applyMuteIfPossible(context.applicationContext)
+        }
+
+        /** Restores the pre-mute volume; only acts when [mute] actually took effect, else user silence would become sound. */
+        @Synchronized
+        fun restore(context: Context) {
+            laneWantsMute = false
+            restoreNow(context.applicationContext)
+        }
+
+        /**
+         * Called by AudioPlayer when its speaker output starts or stops being audible. Muting
+         * yields while the downlink plays (STREAM_MUSIC is global), then re-applies afterwards
+         * if the playback lane is still sending.
+         */
+        @Synchronized
+        fun setDownlinkActive(context: Context, active: Boolean) {
+            if (downlinkActive == active) {
+                return
+            }
+            downlinkActive = active
+            val app = context.applicationContext
+            if (active) {
+                restoreNow(app)
+            } else if (laneWantsMute) {
+                applyMuteIfPossible(app)
+            }
+        }
+
+        /**
+         * Repairs a media volume left at 0 by a process that died while sending. Runs at app
+         * start; no-op while this process is actively muting. Restores only if the stream is still
+         * silent, so a volume the user chose afterwards wins.
+         */
+        @Synchronized
+        fun recover(context: Context) {
             if (muted) {
+                return
+            }
+            val app = context.applicationContext
+            val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            if (!prefs.getBoolean(KEY_MUTED, false)) {
+                return
+            }
+            val saved = prefs.getInt(KEY_SAVED, -1)
+            prefs.edit().remove(KEY_MUTED).remove(KEY_SAVED).commit()
+            Log.i(TAG, "recovering media volume from a previous process (saved=$saved)")
+            restoreVolume(app, saved)
+        }
+
+        private fun applyMuteIfPossible(context: Context) {
+            if (muted || downlinkActive) {
                 return
             }
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
@@ -165,28 +238,49 @@ object PlaybackCapture {
                     Log.i(TAG, "already silent, not taking over")
                     return
                 }
+                // Persist BEFORE muting: a kill between these two lines must still be recoverable.
+                val persisted = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                    .putBoolean(KEY_MUTED, true)
+                    .putInt(KEY_SAVED, current)
+                    .commit()
+                if (!persisted) {
+                    Log.w(TAG, "could not persist saved volume; muting anyway")
+                }
                 savedVolume = current
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
                 muted = true
                 Log.i(TAG, "speaker muted (was $current)")
             }.onFailure {
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                    .remove(KEY_MUTED).remove(KEY_SAVED).apply()
                 Log.w(TAG, "mute failed: ${it.javaClass.simpleName}: ${it.message}")
             }
         }
 
-        /** Restores the pre-mute volume; only acts when [mute] actually took effect, else user silence would become sound. */
-        fun restore(context: Context) {
+        private fun restoreNow(context: Context) {
             if (!muted) {
                 return
             }
             val saved = savedVolume
             muted = false
             savedVolume = -1
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .remove(KEY_MUTED).remove(KEY_SAVED).apply()
+            restoreVolume(context, saved)
+        }
+
+        private fun restoreVolume(context: Context, saved: Int) {
             if (saved <= 0) {
                 return
             }
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             runCatching {
+                val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                if (current != 0) {
+                    // The user changed volume during the session; their choice wins.
+                    Log.i(TAG, "volume changed during session (now $current), not restoring $saved")
+                    return
+                }
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, saved, 0)
                 Log.i(TAG, "speaker restored to $saved")
             }.onFailure {

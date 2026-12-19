@@ -68,14 +68,49 @@ public:
         return is;
     }
 
+    enum class codec_t {
+        codec_pcm = 0,
+        codec_opus = 1,
+    };
+
+    /** Selected wire PCM sample format (used by both the framer and AudioFormat). */
+    struct wire_pcm_format_t {
+        int bits = 16;
+        bool is_float = false;
+        AudioFormat::Encoding proto_encoding = AudioFormat::ENCODING_PCM_16BIT;
+    };
+    static wire_pcm_format_t wire_pcm_format(encoding_t enc)
+    {
+        switch (enc) {
+        case encoding_t::encoding_f32:
+            return { 32, true, AudioFormat::ENCODING_PCM_FLOAT };
+        case encoding_t::encoding_s8:
+            return { 8, false, AudioFormat::ENCODING_PCM_8BIT };
+        case encoding_t::encoding_s24:
+            return { 24, false, AudioFormat::ENCODING_PCM_24BIT };
+        case encoding_t::encoding_s32:
+            return { 32, false, AudioFormat::ENCODING_PCM_32BIT };
+        default:
+            return { 16, false, AudioFormat::ENCODING_PCM_16BIT };
+        }
+    }
+
     struct capture_config {
         std::string endpoint_id;
-        encoding_t encoding = encoding_t::encoding_default;
-        int channels = 0;
+        encoding_t encoding = encoding_t::encoding_s16; // wire PCM bit depth (8/16/24/32/float)
+        int channels = 0;      // legacy v1-only fields kept for settings.ini compatibility
         int sample_rate = 0;
         // true: capture what a render endpoint plays (WASAPI loopback, "system sound").
         // false: capture a recording endpoint (microphone / line-in).
         bool loopback = true;
+        // v2: always 48 kHz / stereo; bit depth follows `encoding` (16-bit default), Opus is
+        // always 16-bit PCM internally.
+        codec_t codec = codec_t::codec_pcm;
+        int frame_ms_x10 = 75;      // 75 = 7.5 ms, 50 = 5 ms; higher bit depths auto-fit the datagram
+        int opus_bitrate = 160000;  // stereo music default
+        // Wire protocol: 2 = PCM v2 (default framed + jitter buffer + PLC), 1 = legacy raw PCM.
+        // v1 uses the same converted 48 kHz / stereo payload, without the 14-byte header.
+        int proto_version = 2;
     };
 
     audio_manager();
@@ -86,6 +121,13 @@ public:
     void do_loopback_recording(std::shared_ptr<network_manager> network_manager, const capture_config& config);
 
     std::string get_format_binary();
+    /**
+     * v2 AudioFormat protobuf (proto_version=2, encoding/bit depth, codec, frame_ms_x10,
+     * capabilities, ports). codec_override / frame_ms_override / encoding_override < 0 use the
+     * capture configuration.
+     */
+    std::string get_format_v2_binary(int base_port, int codec_override = -1, int frame_ms_override = -1,
+                                     int encoding_override = -1);
 
     /**
      * True once the capture thread has negotiated a real format (channels / sample rate set).
@@ -134,6 +176,10 @@ private:
      * read half-written while ready is still true from the previous round.
      */
     mutable std::mutex _format_mutex;
+    int _config_codec = 0;
+    int _config_encoding = 4; // encoding_t, 4 = 16-bit
+    int _config_frame_ms_x10 = 75;
+    int _config_opus_bitrate = 160000;
     mutable std::mutex _error_mutex;
     std::string _capture_error;
     std::string _format_notice;

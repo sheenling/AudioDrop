@@ -112,9 +112,15 @@ class PairingService : Service() {
         }
 
         fun cancel(context: Context) {
-            context.startService(
-                Intent(context, PairingService::class.java).setAction(ACTION_CANCEL)
-            )
+            // A background startService() throws IllegalStateException on Android 8+; the caller
+            // only wants to end the flow, so never let that escape into the caller.
+            runCatching {
+                context.startService(
+                    Intent(context, PairingService::class.java).setAction(ACTION_CANCEL)
+                )
+            }.onFailure {
+                runCatching { context.stopService(Intent(context, PairingService::class.java)) }
+            }
         }
     }
 
@@ -132,10 +138,14 @@ class PairingService : Service() {
         when (intent?.action) {
             ACTION_CODE -> {
                 // The action may arrive after the process was reaped; make sure we are foreground
-                // before doing anything else, or Android 12+ kills the service mid-pairing.
-                startForegroundCompat(buildNotification(NotificationCompat.PRIORITY_LOW))
+                // before doing anything else, or Android 12+ kills the service mid-pairing. When
+                // the system refuses the foreground promotion, fail visibly instead of running
+                // on as a background-start service that is likely to be killed silently.
+                if (!startForegroundCompat(buildNotification(NotificationCompat.PRIORITY_LOW))) {
+                    return START_NOT_STICKY
+                }
                 val code = readCode(intent).orEmpty().trim()
-                if (code.length == 6) handleCode(code) else discover()
+                if (code.length == 6) handleCode(code) else repostCodePrompt()
             }
             ACTION_CANCEL -> {
                 stopForegroundCompat()
@@ -152,10 +162,27 @@ class PairingService : Service() {
         super.onDestroy()
     }
 
+    /**
+     * A reply that is not six digits cannot be sent to adbd. If the prompt is still up (the usual
+     * case: the user typed too few digits), re-post the same code request instead of restarting
+     * the up-to-five-minute port search; only search again when the port is already lost (e.g.
+     * the reply arrived after process death, so the in-memory port is gone).
+     */
+    private fun repostCodePrompt() {
+        if (PairingSession.port > 0) {
+            PairingSession.portFound(PairingSession.port)
+            notify(buildCodeRequest(PairingSession.port))
+        } else {
+            discover()
+        }
+    }
+
     // --- step 1+2: find the port, then ask for the code in the shade ---------------------------
 
     private fun discover() {
-        startForegroundCompat(buildNotification(NotificationCompat.PRIORITY_LOW))
+        if (!startForegroundCompat(buildNotification(NotificationCompat.PRIORITY_LOW))) {
+            return
+        }
         PairingSession.beginSearching()
         discoveryJob?.cancel()
         discoveryJob = scope.launch {
@@ -353,12 +380,31 @@ class PairingService : Service() {
         nm.notify(NOTIFICATION_ID, notification)
     }
 
-    private fun startForegroundCompat(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+    /**
+     * Enters the foreground with the connectedDevice type.
+     *
+     * Android 14+ can reject the type (e.g. a reply PendingIntent delivered in the background after
+     * process death). That used to be logged and ignored, leaving a background-start service that
+     * the system can kill mid-pairing while the UI (a process-static session) never sees a terminal
+     * state. Now a refusal is reported: the session becomes FAILED, a failure notification is
+     * posted, and the service stops. Returns true when the service really is foreground.
+     */
+    private fun startForegroundCompat(notification: Notification): Boolean {
+        val result = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
         }
+        result.onFailure {
+            android.util.Log.w("PairingService", "startForeground failed: ${it.message}")
+            val message = getString(R.string.notif_pair_fg_failed)
+            PairingSession.finish(PairingSession.Stage.FAILED, message)
+            runCatching { notify(buildFailed(message)) }
+            stopSelf()
+        }
+        return result.isSuccess
     }
 
     private fun stopForegroundCompat() {

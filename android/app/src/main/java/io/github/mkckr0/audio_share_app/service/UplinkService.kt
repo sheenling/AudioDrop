@@ -138,6 +138,9 @@ class UplinkService : Service() {
         Log.d(tag, "onCreate")
         instance = this
         createChannel()
+        // Cold start via a tile/overlay can skip MainActivity; repair a media volume left at 0
+        // by a process killed during 本机外放 here as well (idempotent).
+        io.github.mkckr0.audio_share_app.audio.PlaybackCapture.SpeakerMute.recover(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

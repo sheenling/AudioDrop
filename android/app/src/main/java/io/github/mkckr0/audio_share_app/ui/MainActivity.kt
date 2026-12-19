@@ -21,12 +21,14 @@ import android.content.ComponentName
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.core.os.bundleOf
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import io.github.mkckr0.audio_share_app.audio.PlaybackCapture
 import io.github.mkckr0.audio_share_app.service.FloatingService
 import io.github.mkckr0.audio_share_app.service.PlaybackService
 import io.github.mkckr0.audio_share_app.ui.screen.MainScreen
@@ -40,7 +42,23 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        enableEdgeToEdge()
+        // If the previous process was killed while 本机外放 had muted STREAM_MUSIC, put the saved
+        // volume back before the UI (or the user) has to notice a silent phone.
+        PlaybackCapture.SpeakerMute.recover(this)
+
+        // The app palette is always light (AudioDropColors + Theme.Material.Light) on every Android
+        // version. enableEdgeToEdge()'s default SystemBarStyle.auto follows the *system* dark mode
+        // to choose the status/navigation bar icon colour, so on a phone in dark mode the icons
+        // turned white on our light canvas — invisible. On Android 15 (targetSdk 35 enforces
+        // edge-to-edge) that is unavoidable without forcing the light style. Keep the stock light
+        // scrims but always request dark icons ("light" system bars).
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.auto(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT,
+            ) { false },
+            navigationBarStyle = SystemBarStyle.auto(0xE6FFFFFF.toInt(), 0x801B1B1B.toInt()) { false },
+        )
         setContent {
             AppTheme {
                 MainScreen()

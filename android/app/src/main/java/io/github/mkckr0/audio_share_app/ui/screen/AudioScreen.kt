@@ -85,7 +85,17 @@ fun AudioScreen() {
                     if (info.channels == 1) context.getString(R.string.track_mono)
                     else context.getString(R.string.track_stereo),
                 )
-                KeyValue(context.getString(R.string.track_encoding), info.encodingName)
+                KeyValue(context.getString(R.string.track_encoding),
+                    info.wireEncoding.ifEmpty { info.encodingName })
+                KeyValue(
+                    context.getString(R.string.track_codec),
+                    if (info.codec == "opus") context.getString(R.string.track_codec_opus)
+                    else context.getString(R.string.track_codec_pcm),
+                )
+                KeyValue(context.getString(R.string.track_frame), "%.1f ms".format(info.frameMs))
+                KeyValue(context.getString(R.string.track_jitter), "${info.jitterMs} ms")
+                KeyValue(context.getString(R.string.track_late), "${info.late}")
+                KeyValue(context.getString(R.string.track_plc), "${info.plc}")
                 KeyValue(context.getString(R.string.track_buffer), "${info.bufferMs} ms")
                 KeyValue(
                     context.getString(R.string.track_low_latency),
@@ -184,9 +194,16 @@ fun AudioScreen() {
                 step = 1f,
             )
             Hint(context.getString(R.string.buffer_scale_when))
-            // Jitter buffer: the protocol has no sequence numbers or timestamps, so true reordering is
-            // impossible — but a small reserve can absorb a network hiccup. Default 0 = off; the core
-            // path stays untouched.
+            SliderConfig(
+                key = AudioConfigKeys.JITTER_MS,
+                title = context.getString(R.string.label_jitter_buffer),
+                valueFormatter = { "%1.0f ms".format(it) },
+                defaultValue = remember { context.getFloat(R.string.default_jitter_ms) },
+                valueRange = 5f..80f,
+                step = 5f,
+            )
+            Hint(context.getString(R.string.jitter_when))
+            // Legacy v1 pre-buffer; v2 uses the jitter buffer target above.
             SliderConfig(
                 key = AudioConfigKeys.PREBUFFER_MS,
                 title = context.getString(R.string.label_prebuffer),

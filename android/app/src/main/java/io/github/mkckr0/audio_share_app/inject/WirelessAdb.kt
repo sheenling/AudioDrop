@@ -160,6 +160,9 @@ object WirelessAdb {
         lastError = null
         runCatching {
             ensureIdentity(context)
+            if (!wirelessDebuggingEnabled(context)) {
+                throw IllegalStateException("无线调试未开启：请到 开发者选项 → 无线调试 打开后再试")
+            }
             // Right after a pairing adbd tears its listener down and re-binds on a new port, so the
             // first round can legitimately find nothing. Give it two rounds ~1 s apart; each round
             // also re-runs mDNS, which is what picks the new port up.
@@ -275,6 +278,19 @@ object WirelessAdb {
     }
 
     fun describe(t: Throwable): String = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+
+    /**
+     * Best-effort check of the system's wireless-debugging switch (`adb_wifi_enabled`, the key the
+     * Settings app uses; there is no public API). Absent or unreadable counts as enabled so an
+     * unknown ROM never blocks a working connection. When it is explicitly off, discovery would
+     * otherwise spin for up to ~80 s before failing — fail fast instead.
+     */
+    private fun wirelessDebuggingEnabled(context: Context): Boolean = runCatching {
+        val raw = android.provider.Settings.Global.getString(
+            context.contentResolver, "adb_wifi_enabled"
+        )
+        raw == null || raw != "0"
+    }.getOrDefault(true)
 
     // --- port sources that do not need NsdManager ----------------------------------------------
 

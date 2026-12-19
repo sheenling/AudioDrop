@@ -6,8 +6,8 @@
 #include <winver.h>
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,1,1,0
- PRODUCTVERSION 0,1,1,0
+ FILEVERSION 0,2,0,0
+ PRODUCTVERSION 0,2,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -20,12 +20,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "sheenling"
             VALUE "FileDescription", "AudioDrop desktop agent"
-            VALUE "FileVersion", "0.1.1.0"
+            VALUE "FileVersion", "0.2.0.0"
             VALUE "InternalName", "audiodrop"
             VALUE "LegalCopyright", "Copyright 2026 the AudioDrop authors"
             VALUE "OriginalFilename", "audiodrop.exe"
             VALUE "ProductName", "AudioDrop"
-            VALUE "ProductVersion", "0.1.1.0"
+            VALUE "ProductVersion", "0.2.0.0"
         END
     END
     BLOCK "VarFileInfo"

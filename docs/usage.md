@@ -7,25 +7,63 @@ Run `audiodrop.exe` — the installer and the portable folder run the same app.
 folder writable (the per-user installer under
 `%LOCALAPPDATA%\Programs\AudioDrop` always is). The log is truncated at each
 launch. A legacy `%APPDATA%\AudioDrop\settings.ini` is migrated on first launch;
-uninstalling removes the program, `settings.ini` and `audiodrop.log`.
+uninstalling removes the program, `README.txt`, `LICENSE.txt`,
+`THIRD-PARTY-NOTICES.txt`, `settings.ini`, `audiodrop.log` and the shortcuts.
+
+The installer refuses to run while AudioDrop is running and shows 「AudioDrop
+正在运行。请先从托盘图标退出，然后重新运行安装程序。」 — quit from the tray icon,
+then run the installer again. Only one instance runs: launching the exe again
+brings the existing window back, even from the tray.
 
 ### Pages
 
 | Page | What it does |
 |---|---|
 | 状态 / Status | start/stop/restart, run state, the listening address, the current source and the number of connected phones; a card shows the address to type on the phone with a copy button |
-| 发送 / Send | pick the source — 电脑输出 · 系统声音 (WASAPI loopback of what the PC plays) or 电脑输入 · 麦克风 (a real recording device) — and the format: encoding, channels, sample rate |
+| 发送 / Send | pick the source — 电脑输出 · 系统声音 (WASAPI loopback of what the PC plays) or 电脑输入 · 麦克风 (a real recording device) — and the stream format: protocol (PCM v2 / PCM v1 legacy), codec (PCM / Opus), PCM bit depth and frame length |
 | 链路 / Link | bind address (choose an adapter, `127.0.0.1` for local/adb reverse, or `0.0.0.0` for all) and port (default `42730`) |
 | 接收 / Receive | which output device plays the phone's audio; the two uplink lanes (本机麦克风 / 本机外放) are independent and are started from the phone |
 | 设置 / Settings | launch behaviour, log level, language, log folder, About |
 
-Format details on 发送: encoding defaults to `16-bit`; it can also follow the
-device or be fixed at `32-bit float`, `24-bit`, `32-bit` or `8-bit`. Channels
-follow the device (mono/stereo), and the sample rate can follow the device or be
-fixed at `44100`, `48000` or `96000 Hz`. **48000 Hz / stereo is the recommended
-setting.** Loopback capture
-must use the device mix format, so a mono request is usually merged to stereo.
-Format changes apply after Stop → Start.
+Format details on 发送: **protocol** is `PCM v2` (default) or `PCM v1` legacy
+(`settings.ini` `proto_version=2|1`) and applies on the next connection.
+**Codec** is `PCM` or `Opus` (10 ms frames, ~160 kbps stereo); the phone
+follows the negotiated codec and falls back to PCM v2 if its APK has no Opus
+library. **PCM bit depth** defaults to `16-bit` (zero-conversion on the phone)
+and can be `8-bit` (unsigned with TPDF dither, half bandwidth, hissy) or
+`24-bit` / `32-bit` / `32-bit float` for debug/compat. **Frame length** is
+`7.5 ms` (1440 B at 16-bit) by default or `5 ms`; 24-bit auto-fits to 5 ms and
+32-bit/float to 3.5 ms so one frame fits the 1454-byte datagram. The wire
+format is always 48 kHz stereo: mono devices are upmixed on the PC and other
+device rates are resampled by soxr. Codec, bit depth and frame length changes
+apply after Stop → Start; the protocol version applies on the next connection.
+
+### 链路 / Link page
+
+The address is the network adapter to listen on: an adapter's address,
+`127.0.0.1` (local only, for `adb reverse`) or `0.0.0.0` (all adapters). The
+port defaults to `42730` and is clamped to 1–65533, because the uplink listens
+on port + 2. While the agent is running, address and port edits apply only
+after 停止 → 启动 — the page keeps showing the address it is actually listening
+on so phones can keep using it.
+
+### 接收 / Receive page
+
+麦克风 (the phone's real microphone) and 外放 (the phone's own output) are
+independent lanes, each with its own PC output device, 音量 and 增益. A device
+change applies the next time the phone starts that lane (toggle 发送 off/on on
+the phone to move a running lane); 音量 and 增益 act on audio already arriving.
+If a lane's device is the same device the 发送 page captures, the page warns
+that the phone may hear its own echo and offers 换成其它设备. To use phone audio
+as a microphone in another PC app, pick a virtual cable (e.g. VoiceMeeter
+Input / CABLE Input) and select the matching Output device as the microphone
+in WeChat or Discord.
+
+正在接收的手机 lists every live uplink lane as `#id` plus `mic`/`out`, channels,
+data sent, and on v2 `buf` (buffered ms), `late`, `plc`, `lost` and `drop`
+counters; the same phone can appear twice, once per lane. Each lane costs
+768 kbit/s (mono) or 1.5 Mbit/s (stereo). Several phones can send at once, and
+stopping a lane on the phone does not affect the PC → phone stream.
 
 ### Settings page
 
@@ -38,21 +76,27 @@ Format changes apply after Stop → Start.
 | 打开日志文件夹 | opens the folder that contains `audiodrop.log`; the full path is shown below the button |
 | 关于 | version and the GitHub releases button |
 
-With close-to-tray on, reopen or quit from the tray icon. The first run may
-raise a Windows Firewall prompt — allow it on **private** networks.
+With close-to-tray on, reopen or quit from the tray icon (显示 AudioDrop /
+退出). The first run may raise a Windows Firewall prompt — allow it on
+**private** networks.
 
 ### USB and adb reverse
 
 USB tethering is the most stable link: enable it on the phone, the PC gets
 another adapter, and the phone connects to that adapter's address.
 
-`adb reverse` forwards **TCP only**. It therefore carries the phone → PC
-(uplink) direction; it cannot carry PC → phone playback, which is UDP. On the
-PC run an extra forward for the uplink:
+`adb reverse` forwards **TCP only**. Forward all three ports so both directions
+work over USB (42731 TCP carries the v2 downlink in place of UDP, and 42732
+carries the uplink) and point the Android app at `127.0.0.1`:
 
 ```
+adb reverse tcp:42730 tcp:42730
+adb reverse tcp:42731 tcp:42731
 adb reverse tcp:42732 tcp:42732
 ```
+
+With a v1 legacy connection the downlink is UDP only, which `adb reverse`
+cannot carry — use Wi-Fi or USB tethering for v1 playback.
 
 ## Android app
 
@@ -76,7 +120,10 @@ Four tabs: **首页**, **注入**, **声音**, **设置**.
   - **本机外放** — stream other apps' playback (Android 10+, screen-capture
     consent; calls cannot be captured and apps may opt out).
   - **两个都发** — both lanes at once.
-- **状态** — per-lane state, queue delay, dropped KiB (raise 预缓冲 on 声音) and errors.
+  Each sending lane shows its state, data sent, dropped frames, queue delay,
+  input device / channels and errors.
+- **状态** — playback log and errors; when playback drops samples it adds
+  `已丢弃 N KiB（缓冲不足，可在「声音」页调大缓冲）`.
 
 The two directions are independent: you can receive, send, both or neither.
 
@@ -114,15 +161,16 @@ Processing is split per path. Every switch takes effect on the next audio packet
 
 | Section | Controls |
 |---|---|
-| 当前音频信息 | read-only: the format the PC actually sends and the track the phone opened — sample rate, channels, encoding, track buffer, whether low-latency is active. Empty until playback starts |
+| 当前音频信息 | read-only: the negotiated stream (codec, frame length, sample rate, channels, wire encoding) and the track the phone opened — buffer size, whether low-latency is active, plus codec/frame/jitter/late/plc counters. Empty until playback starts |
 | 麦克风（注入） | 降噪, 单声道, 自动音量 (AGC), 房间混响 — applied to what injected apps record |
 | 外放 | the same four switches — applied to the speaker |
-| 延迟与抗卡顿 | **缓冲区倍数** (1×–10× MinBufferSize; higher is safer, lower is faster) and **预缓冲** (0–150 ms in 10 ms steps; 0 = off, adds the same amount of latency) |
+| 延迟与抗卡顿 | **抖动缓冲** (5–80 ms, default 15 ms; PCM v2 / Opus target, next connect), **缓冲区倍数** (1×–10× MinBufferSize; higher is safer, lower is faster; skipped while low-latency mode is active) and **预缓冲** (legacy PCM v1 only; 0–150 ms in 10 ms steps; 0 = off, adds the same amount of latency) |
 | 外放响度 | **响度增强器** (0–3000 mB in 100 mB steps; 0 = unchanged, 500–1500 mB is the useful range, louder clips) |
 | 音量在哪调 / Where is volume | a pointer card: speaker volume and injection gain sit on 首页 next to the 接收 switch |
 
-Buffer, prebuffer and loudness changes apply on the next connection, and the
-loudness enhancer also disables low-latency (an effect needs the system mixer).
+Buffer, prebuffer, jitter target and loudness changes apply on the next
+connection, and the loudness enhancer also disables low-latency (an effect needs
+the system mixer).
 The four processing switches apply on the next audio packet. Volume and gain
 are not here — they live on 首页, next to the 接收 switch, and 本机音频能力 is
 on 设置.
@@ -135,15 +183,37 @@ on 设置.
 | 本机音频能力 | one row; opens a dialog with the phone's native rate, frames per buffer, burst, output channels, output device and low-latency support |
 | 注入 | 打开无线调试页面, 清除已保存的配对密钥 (after a failed pairing or a new wireless-debugging session) |
 | 后台运行 | 请求忽略电池优化 / 电池优化设置 — needed for long sessions on aggressive ROMs; the 悬浮球 row turns on the floating ball (overlay permission). Its panel has connect, inject, the three receive modes, volume/gain, the three send lanes and start/stop |
-| 麦克风 | 用哪个麦克风发送 (跟随系统 / 手机内置 / 耳机麦克风), 发送声道数 (自动 / mono / stereo) — both in one dialog |
+| 麦克风 | 用哪个麦克风发送 (跟随系统 / 手机内置麦克风 / 耳机麦克风), 发送声道数 (自动 / 单声道 / 立体声) — both in one dialog |
 | 外放捕获支持 | lists the apps whose audio cannot be captured |
 | 通知 | 通知设置 |
 | 关于 | 许可证, GitHub 发布页 |
+
+Defaults: 主机 starts as `192.168.` and 端口 is `42730`; 断线自动重连, 低延迟模式
+and 注入重采样 are on, Wi-Fi 高性能锁 is off; 抖动缓冲 15 ms, 缓冲区倍数 1×,
+预缓冲 0 and 响度增强器 0.
 
 The **Quick Settings tile** toggles playback. The floating ball can start and
 stop both directions from its panel; on Android 14+ microphone capture must be
 started from the app itself, so the ball asks you to open AudioDrop for
 本机麦克风.
+
+### Permissions
+
+- **Network** (Internet, Wi-Fi state/change) — install-time only. A Wi-Fi
+  multicast lock is taken while 无线 ADB pairing searches for the pairing port
+  over mDNS.
+- **麦克风 (RECORD_AUDIO)** — requested from 首页 the first time a send lane
+  starts; both lanes need it (本机外放's playback capture requires it too).
+- **通知 (Android 13+)** — foreground-service notifications for playback and
+  sending; 无线 ADB pairing needs the notification permission to show the
+  six-digit-code prompt.
+- **屏幕录制** — the system consent dialog for 本机外放, shown when the lane starts.
+- **悬浮球** — the overlay permission is granted on the system screen when the
+  switch under 设置 → 后台运行 is turned on.
+- **忽略电池优化** — optional, from 设置 → 后台运行.
+- **Installed-app list (QUERY_ALL_PACKAGES)** — lists launcher apps and all
+  recorders for the 跟随应用 picker, and the apps scanned by 外放捕获支持.
+- No location, contacts or storage permission is requested.
 
 ## Troubleshooting
 
@@ -159,13 +229,14 @@ started from the app itself, so the ball asks you to open AudioDrop for
 | 注入需要 48 kHz | enable 注入重采样 or set the PC to `48000 Hz` |
 | 策略已注册，但系统没有给出注入通道 | the ROM refused the mix; diagnostics will keep showing the real mic |
 | 未接管（诊断） | re-open the target app; if it stays on the real mic, the ROM does not honour audio-policy injection |
-| 卡顿 / 断音 | raise 预缓冲 and/or 缓冲区倍数, enable Wi-Fi 高性能锁, leave battery optimisation alone |
-| 只有 TCP（adb reverse）时没有电脑声音 | adb reverse cannot carry PC → phone playback; use Wi-Fi or USB tethering |
+| 卡顿 / 断音 | raise 抖动缓冲 (or 预缓冲 on legacy PCM v1), raise 缓冲区倍数, enable Wi-Fi 高性能锁, leave battery optimisation alone |
+| 只有 TCP（adb reverse）时没有电脑声音 | forward all three ports (42730/42731/42732 TCP); 42731 carries the v2 downlink |
 
 ## Ports
 
 | Port | Protocol | Direction |
 |---|---|---|
-| 42730 TCP | commands | phone → PC |
-| 42730 UDP | playback PCM + 4-byte registration | PC → phone |
-| 42732 TCP/UDP | uplink PCM + registration | phone → PC |
+| 42730 TCP | commands | both |
+| 42730 UDP | playback media (PC → phone); 4-byte playback-id registration (phone → PC) | both |
+| 42731 TCP | v2 downlink for loopback / `adb reverse` (u32 id, then u16 len + frame) | PC → phone |
+| 42732 TCP/UDP | uplink media + 4-byte lane-id registration | phone → PC |

@@ -27,6 +27,8 @@ object AudioConfigKeys {
     const val LOUDNESS_ENHANCER = "loudness_enhancer"
     /** Milliseconds of audio to accumulate before the first write. 0 = off (current behaviour). */
     const val PREBUFFER_MS = "prebuffer_ms"
+    /** v2 adaptive jitter buffer target in ms (default 15, range 5-80). */
+    const val JITTER_MS = "jitter_ms"
 }
 
 object AppSettingsKeys {

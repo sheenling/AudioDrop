@@ -81,6 +81,14 @@ class NetClient(val context: Context) {
     private val tcpSocket get() = _tcpSocket!!
 
     /**
+     * True once the control handshake has completed and the control reader is running. A socket
+     * object exists earlier (right after TCP connect), but writing an uplink request before this
+     * would interleave with the handshake bytes on the same stream.
+     */
+    @Volatile
+    private var _ready = false
+
+    /**
      * The control connection's ONLY write channel; valid after the handshake. Never call
      * `tcpSocket.openWriteChannel()` per command: it attaches a new channel each time, a socket
      * allows exactly one writer, and the second call throws
@@ -108,10 +116,21 @@ class NetClient(val context: Context) {
      * queue is what pairs an answer with its request. Concurrent because the reader pops on the IO
      * coroutine while the lane coroutine pushes.
      */
-    private val _uplinkPending = java.util.concurrent.ConcurrentLinkedQueue<CompletableDeferred<Int>>()
+    private val _uplinkPending = java.util.concurrent.ConcurrentLinkedQueue<UplinkPending>()
     private val _uplinkLanes = java.util.concurrent.ConcurrentHashMap<Int, UplinkLane>()
     /** Serialises start requests so two lanes cannot interleave their request bytes. */
     private val _uplinkStartMutex = Mutex()
+
+    /**
+     * One in-flight uplink start request. [closed] marks a request whose waiter gave up (timeout):
+     * the entry stays in the FIFO so the PC's late reply is consumed by it instead of being paired
+     * with a newer request, and the control reader drops that reply instead of completing anything.
+     */
+    private class UplinkPending {
+        val deferred = CompletableDeferred<Int>()
+        @Volatile
+        var closed = false
+    }
 
     /** One uplink session. `source` 0 = microphone, 1 = phone output. */
     private class UplinkLane(val source: Int) {
@@ -134,7 +153,22 @@ class NetClient(val context: Context) {
          * coroutines created.
          */
         var outbox: kotlinx.coroutines.channels.Channel<ByteArray>? = null
+        /** v2 framing parameters for this lane (negotiated on the control connection). */
+        var v2: Boolean = false
+        var codec: Int = 0
+        var frameMsX10: Int = 100
     }
+
+    /** Negotiated v2 AudioFormat; null = legacy v1 connection. */
+    @Volatile
+    private var _v2Format: AudioFormat? = null
+    private var _mediaReceiver: MediaReceiverV2? = null
+    private var _downlinkTcpSupported: Boolean = false
+
+    val negotiatedV2: Boolean get() = _v2Format != null
+    val negotiatedCodec: Int
+        get() = if (_v2Format?.codec == AudioFormat.Codec.CODEC_OPUS) 1 else 0
+    val downlinkTcpSupported: Boolean get() = _downlinkTcpSupported
 
     private companion object {
         /**
@@ -204,6 +238,21 @@ class NetClient(val context: Context) {
          */
         CMD_PLAY,
         CMD_PAUSE,
+
+        // v2 (0.2.0), appended so v1 ordinals never change.
+        CMD_GET_FORMAT_V2,
+        CMD_STATS_REPORT,
+        CMD_CLIENT_CAPS,
+    }
+
+    /** Capability bits exchanged in CMD_CLIENT_CAPS / AudioFormat.capabilities. */
+    object Caps {
+        const val PCM = 1 shl 0
+        const val OPUS_DECODE = 1 shl 1
+        const val OPUS_ENCODE = 1 shl 2
+        const val TCP_DOWNLINK = 1 shl 3
+        const val STATS = 1 shl 4
+        const val FEC = 1 shl 5
     }
 
     /** Why the PC refused an uplink request. Mirrors the server's `reason` field. */
@@ -218,6 +267,10 @@ class NetClient(val context: Context) {
         val scope: CoroutineScope
         suspend fun log(message: String)
         suspend fun onReceiveAudioFormat(format: AudioFormat)
+        /** v2 format announcement (fixed 48 kHz/16-bit/stereo + negotiated codec/frame length). Defaults to v1. */
+        suspend fun onReceiveFormatV2(format: AudioFormat) = onReceiveAudioFormat(format)
+        /** One validated v2 media payload; called on the receiver thread, must not block. */
+        fun onReceiveV2Frame(payload: ByteArray, offset: Int, length: Int, header: FrameHeader) {}
         suspend fun onPlaybackStarted()
         suspend fun onReceiveAudioData(audioData: ByteBuffer)
         suspend fun onError(message: String?, cause: Throwable?)
@@ -245,8 +298,16 @@ class NetClient(val context: Context) {
         }
     }
 
-    fun start(host: String, port: Int, callback: Callback) {
-        connect(host, port, callback, withPlayback = true)
+    /**
+     * Starts the playback connection. [onReady] is invoked once the control handshake has
+     * completed and the control channel (reader + write channel) is usable; it is never invoked
+     * when the attempt fails or is stopped. Callers that borrow this connection for the uplink
+     * (UplinkController.attachClient) must wait for it instead of attaching right after start():
+     * the connect/handshake is asynchronous, and an uplink request sent before it ends would be
+     * written into the handshake stream or fail against a not-yet-connected socket.
+     */
+    fun start(host: String, port: Int, callback: Callback, onReady: (() -> Unit)? = null) {
+        connect(host, port, callback, withPlayback = true, onReady = onReady)
     }
 
     /**
@@ -271,6 +332,7 @@ class NetClient(val context: Context) {
         callback: Callback,
         withPlayback: Boolean,
         ready: CompletableDeferred<Unit>? = null,
+        onReady: (() -> Unit)? = null,
     ) {
         Log.d(tag, "$host:$port playback=$withPlayback")
         _scope = defaultScope()
@@ -293,22 +355,30 @@ class NetClient(val context: Context) {
                 }
                 _connectedHost = host
             } catch (e: TimeoutCancellationException) {
-                releaseHalfOpen()
-                ready?.completeExceptionally(e)
-                throw Exception(context.getString(R.string.label_timeout))
+                if (isActive) {
+                    failConnect(callback, ready, context.getString(R.string.label_timeout), e)
+                } else {
+                    abortConnect(ready, e)
+                }
+                return@launch
             } catch (e: UnresolvedAddressException) {
-                releaseHalfOpen()
-                ready?.completeExceptionally(e)
-                throw Exception(context.getString(R.string.label_unresolved_address))
+                if (isActive) {
+                    failConnect(callback, ready, context.getString(R.string.label_unresolved_address), e)
+                } else {
+                    abortConnect(ready, e)
+                }
+                return@launch
+            } catch (e: CancellationException) {
+                // stop() cancelled this attempt (user disconnected): cleanup only, no error callback.
+                abortConnect(ready, e)
+                return@launch
             } catch (e: Throwable) {
-                // Connection refused / network unreachable etc. There used to be no catch-all here:
-                // the exception bubbled to the handler but startControlOnly's ready never completed,
-                // so the send-only lane hung at "starting" and the mic was never opened.
-                releaseHalfOpen()
-                ready?.completeExceptionally(
-                    if (e is Exception) e else Exception(e.message ?: e.javaClass.simpleName)
-                )
-                throw e
+                if (isActive) {
+                    failConnect(callback, ready, e.message ?: e.javaClass.simpleName, e)
+                } else {
+                    abortConnect(ready, e)
+                }
+                return@launch
             }
             _callback?.launch {
                 log("TCP connected")
@@ -318,51 +388,116 @@ class NetClient(val context: Context) {
             // Opened exactly once here; every later write reuses it (see the _tcpWrite comment).
             _tcpWrite = tcpSocket.openWriteChannel()
 
-            if (!withPlayback) {
-                // Nothing to negotiate: only the uplink answers arrive on this channel.
-                ready?.complete(Unit)
-                launchControlReader(tcpReadChannel)
-                return@launch
-            }
-
-            // get format
-            if (!writeControl { it.writeCMD(CMD.CMD_GET_FORMAT) }) {
+            // ---- v2 handshake first; fall back to the v1 CMD_GET_FORMAT on older PCs.
+            // This also runs for control-only connections (uplink-only send lanes) so the PC
+            // negotiates v2 framing/codec even when the phone never opened playback.
+            var negotiatedFormat: AudioFormat? = null
+            var isV2 = false
+            if (!writeControl { it.writeCMD(CMD.CMD_GET_FORMAT_V2) }) {
                 failHandshake(context.getString(R.string.label_link_broken))
                 return@launch
             }
             var cmd = tcpReadChannel.readCMD()
-            if (cmd == CMD.CMD_ERROR) {
-                // The PC's capture is not ready yet (just started) or its device has a problem. This
-                // used to arrive as a 0 Hz empty format and fail later as "unsupported"; now the PC
-                // states the reason directly.
+            if (cmd == CMD.CMD_GET_FORMAT_V2) {
+                val fmt = tcpReadChannel.readAudioFormat()
+                if (fmt == null || fmt.protoVersion < 2) {
+                    failHandshake("malformed v2 audio format")
+                    return@launch
+                }
+                var caps = Caps.PCM or Caps.TCP_DOWNLINK or Caps.STATS or Caps.FEC
+                if (OpusCodec.isAvailable(context)) {
+                    caps = caps or Caps.OPUS_DECODE or Caps.OPUS_ENCODE
+                }
+                if (!writeControl { it.writeCMDWithCaps(CMD.CMD_CLIENT_CAPS, caps) }) {
+                    failHandshake(context.getString(R.string.label_link_broken))
+                    return@launch
+                }
+                val cmd2 = tcpReadChannel.readCMD()
+                if (cmd2 == CMD.CMD_ERROR) {
+                    val reason = runCatching { tcpReadChannel.readIntLE() }.getOrDefault(0)
+                    Log.w(tag, "PC refused CLIENT_CAPS reason=$reason")
+                    failHandshake(context.getString(R.string.label_format_not_ready))
+                    return@launch
+                }
+                if (cmd2 != CMD.CMD_CLIENT_CAPS) {
+                    failHandshake("unexpected cmd $cmd2 during CLIENT_CAPS")
+                    return@launch
+                }
+                val finalFmt = tcpReadChannel.readAudioFormat()
+                if (finalFmt == null) {
+                    failHandshake("malformed v2 final format")
+                    return@launch
+                }
+                negotiatedFormat = finalFmt
+                isV2 = true
+                _v2Format = finalFmt
+            } else if (cmd == CMD.CMD_ERROR) {
                 val reason = runCatching { tcpReadChannel.readIntLE() }.getOrDefault(0)
-                Log.w(tag, "PC refused get_format reason=$reason")
-                _callback?.launch {
-                    log(context.getString(R.string.label_format_not_ready))
-                }?.join()
-                // A plain return would leave the connected socket open: UI shows "connected",
-                // playback sits at buffering, the PC never pushes — no sound and no reconnect.
-                // Tear the session down explicitly here.
-                failHandshake(context.getString(R.string.label_format_not_ready))
+                if (reason == ErrorReason.UNKNOWN_COMMAND) {
+                    // Old PC: unknown command, keep the connection and use v1 CMD_GET_FORMAT.
+                    _v2Format = null
+                    if (!writeControl { it.writeCMD(CMD.CMD_GET_FORMAT) }) {
+                        failHandshake(context.getString(R.string.label_link_broken))
+                        return@launch
+                    }
+                    cmd = tcpReadChannel.readCMD()
+                    if (cmd == CMD.CMD_ERROR) {
+                        val reason2 = runCatching { tcpReadChannel.readIntLE() }.getOrDefault(0)
+                        Log.w(tag, "PC refused get_format reason=$reason2")
+                        _callback?.launch {
+                            log(context.getString(R.string.label_format_not_ready))
+                        }?.join()
+                        failHandshake(context.getString(R.string.label_format_not_ready))
+                        return@launch
+                    }
+                    if (cmd != CMD.CMD_GET_FORMAT) {
+                        failHandshake("unexpected cmd $cmd during GET_FORMAT")
+                        return@launch
+                    }
+                    val fmt = tcpReadChannel.readAudioFormat()
+                    if (fmt == null) {
+                        failHandshake("malformed audio format")
+                        return@launch
+                    }
+                    negotiatedFormat = fmt
+                } else if (reason == ErrorReason.NO_ENDPOINT) {
+                    // reason=3: new PC whose capture format is not ready yet (not an old PC).
+                    Log.w(tag, "PC get_format_v2 not ready reason=$reason")
+                    _callback?.launch {
+                        log(context.getString(R.string.label_format_not_ready))
+                    }?.join()
+                    failHandshake(context.getString(R.string.label_format_not_ready))
+                    return@launch
+                } else {
+                    failHandshake("PC error reason=$reason during GET_FORMAT_V2")
+                    return@launch
+                }
+            } else {
+                failHandshake("unexpected cmd $cmd during GET_FORMAT_V2")
                 return@launch
             }
-            if (cmd != CMD.CMD_GET_FORMAT) {
-                failHandshake("unexpected cmd $cmd during GET_FORMAT")
-                return@launch
-            }
-            val audioFormat = tcpReadChannel.readAudioFormat()
+            val audioFormat = negotiatedFormat
             if (audioFormat == null) {
                 failHandshake("malformed audio format")
                 return@launch
             }
+            if (!withPlayback) {
+                // Control-only (uplink send lane): v2 format/caps already negotiated above; do not
+                // create an AudioTrack or start playback, only answer uplink requests.
+                _ready = true
+                ready?.complete(Unit)
+                launchControlReader(tcpReadChannel)
+                return@launch
+            }
             _callback?.launch {
-                onReceiveAudioFormat(audioFormat)
+                if (isV2) onReceiveFormatV2(audioFormat) else onReceiveAudioFormat(audioFormat)
             }?.join()   // wait AudioTrack created
             // The format callback now reports failure instead of throwing (throwing killed the app).
             // Without this check the stream would be asked to start and the PC would push audio into
             // a phone with no track.
             if (_callback?.formatAccepted == false) {
                 Log.w(tag, "format not accepted; not starting playback")
+                _v2Format = null
                 failHandshake(context.getString(R.string.label_unsupported_format))
                 return@launch
             }
@@ -399,13 +534,10 @@ class NetClient(val context: Context) {
                 onPlaybackStarted()
             }
 
-//            _udpSocket = aSocket(selectorManager).udp()
-//                .connect(InetSocketAddress(host, port))
             // Bind the downlink UDP to the TCP local address: on dual-SIM/multi-NIC machines this
             // keeps UDP on the same NIC as TCP, else the routing table may pick another one and the
             // PC never sees a source address it can reply to.
             val localInet = (tcpSocket.localAddress.toJavaAddress() as? java.net.InetSocketAddress)?.address
-            _udpSocket = bindDownlinkUdp(localInet)
 
             // heartbeat loop
             scope.launch {
@@ -419,8 +551,52 @@ class NetClient(val context: Context) {
                 }
             }
             launchControlReader(tcpReadChannel)
+            // Handshake complete and control reader running: the control channel (and therefore
+            // the uplink borrow) can be used from here on.
+            _ready = true
+            runCatching { onReady?.invoke() }
 
-            // audio data read loop
+            if (isV2) {
+                // v2 downlink: MediaReceiverV2 reads frames into the AudioPlayer's JitterBuffer.
+                // Loopback (adb reverse) uses the TCP downlink port+1 when the PC supports it;
+                // otherwise UDP. An old PC on loopback keeps the "receive needs UDP" notice.
+                val fmt = audioFormat
+                val loopback = isLoopbackHost(host)
+                val useTcpDownlink = loopback && (fmt.capabilities and Caps.TCP_DOWNLINK) != 0 &&
+                    fmt.downlinkTcpPort > 0
+                _downlinkTcpSupported = useTcpDownlink
+                if (!(loopback && !useTcpDownlink)) {
+                    val receiver = MediaReceiverV2(
+                        host = host,
+                        port = port,
+                        tcpPort = if (useTcpDownlink) fmt.downlinkTcpPort else 0,
+                        playbackId = id,
+                        useTcp = useTcpDownlink,
+                        bindAddress = localInet?.hostAddress,
+                        onFrame = { payload, offset, length, header ->
+                            _callback?.onReceiveV2Frame(payload, offset, length, header)
+                        },
+                        onError = { message ->
+                            Log.w(tag, "v2 receiver error: $message")
+                            val cb = _callback
+                            if (cb != null) {
+                                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                                    runCatching { cb.onError("downlink: $message", null) }
+                                }
+                            }
+                        },
+                    )
+                    _mediaReceiver = receiver
+                    receiver.start()
+                } else {
+                    Log.w(tag, "v2 on loopback but PC has no TCP downlink (port+1)")
+                }
+                return@launch
+            }
+
+            _udpSocket = bindDownlinkUdp(localInet)
+
+            // v1 audio data read loop
             //
             // Runs on the dedicated high-priority thread (see audioDispatcher): every step here is
             // audio hot path — receive, copy, `AudioTrack.write`. On the shared IO pool, DataStore or
@@ -583,12 +759,20 @@ class NetClient(val context: Context) {
                     CMD.CMD_UPLINK_START -> {
                         val upId = tcpReadChannel.readIntLE()
                         Log.d(tag, "uplink accepted id=$upId")
-                        _uplinkPending.poll()?.complete(upId)
+                        val pending = _uplinkPending.poll()
+                        if (pending == null || pending.closed) {
+                            Log.w(tag, "dropping late uplink reply id=$upId (no live request)")
+                        } else {
+                            pending.deferred.complete(upId)
+                        }
                     }
                     CMD.CMD_ERROR -> {
                         val reason = tcpReadChannel.readIntLE()
                         Log.w(tag, "PC error reason=$reason")
-                        _uplinkPending.poll()?.complete(-reason - 1)   // negative carries the reason
+                        val pending = _uplinkPending.poll()
+                        if (pending != null && !pending.closed) {
+                            pending.deferred.complete(-reason - 1)   // negative carries the reason
+                        }
                         _callback?.launch { onUplinkRejected(reason) }
                     }
                     CMD.CMD_UPLINK_STOP -> {
@@ -609,6 +793,7 @@ class NetClient(val context: Context) {
      * this, every retry (the uplink opens its own client each time) leaks one.
      */
     private fun releaseHalfOpen() {
+        _ready = false
         runCatching { _selectorManager?.close() }
         _selectorManager = null
         runCatching { _scope?.cancel() }
@@ -617,6 +802,30 @@ class NetClient(val context: Context) {
         runCatching { _tcpSocket?.close() }
         _tcpSocket = null
         _tcpWrite = null
+    }
+
+    /**
+     * A connect attempt failed before the handshake started (refused, timeout, unresolvable).
+     * Deliver the error on an independent scope instead of throwing it out of the coroutine:
+     * releaseHalfOpen() cancels that coroutine's scope and clears _callback, so the throw used to
+     * be swallowed as a secondary failure — the UI stayed on "connecting" forever and
+     * auto-reconnect never retried after a failed attempt.
+     */
+    private fun failConnect(callback: Callback, ready: CompletableDeferred<Unit>?, reason: String, cause: Throwable?) {
+        val readyCause = when (cause) {
+            null -> Exception(reason)
+            is Exception -> cause
+            else -> Exception(cause.message ?: cause.javaClass.simpleName)
+        }
+        abortConnect(ready, readyCause)
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            runCatching { callback.onError(reason, cause) }
+        }
+    }
+
+    private fun abortConnect(ready: CompletableDeferred<Unit>?, cause: Throwable) {
+        releaseHalfOpen()
+        ready?.completeExceptionally(cause)
     }
 
     /**
@@ -638,15 +847,21 @@ class NetClient(val context: Context) {
 
     fun stop() {
         Log.d(tag, "stop")
+        _ready = false
         // Cancelling a pending request wakes its waiter with a CancellationException instead of
         // leaving startUplink() hanging on a connection that no longer exists.
         while (true) {
             val pending = _uplinkPending.poll() ?: break
-            pending.cancel()
+            pending.closed = true
+            pending.deferred.cancel()
         }
         for (source in _uplinkLanes.keys.toList()) {
             closeLane(_uplinkLanes.remove(source))
         }
+        runCatching { _mediaReceiver?.stop() }
+        _mediaReceiver = null
+        _v2Format = null
+        _downlinkTcpSupported = false
         _callback?.scope?.cancel()
         _callback = null
         _scope?.cancel()
@@ -679,40 +894,60 @@ class NetClient(val context: Context) {
      *
      * @param channels the channel count actually obtained (1 or 2); the PC parses PCM by it, report honestly.
      * @param source   0 = mic, 1 = playback.
-     * @return >0 channel id; <0 refused; 0 failed without a refusal (e.g. local socket would not open).
+     * @return >0 channel id; <0 refused (-1 connection gone, -2 PC did not answer in time); 0 failed
+     *         without a refusal (local socket would not open, connection not ready).
      */
     suspend fun startUplink(channels: Int, source: Int, host: String, port: Int): Int {
         _uplinkLanes[source]?.takeIf { it.id > 0 }?.let { return it.id }
-        if (_tcpSocket == null) {
+        if (_tcpSocket == null || !_ready) {
+            // Not connected yet or handshake still running: a request now would be written into
+            // the handshake stream. Callers borrow a client only after its ready callback.
             return 0
         }
 
         // The request body and the answer must not interleave with the other lane's request, and
         // the control reader pops answers in the order the PC sends them.
         _uplinkStartMutex.withLock {
-            val pending = CompletableDeferred<Int>()
+            val pending = UplinkPending()
             _uplinkPending.add(pending)
 
             val uplinkPort = port + 2   // must match the server's uplink listener
             val overTcp = isLoopbackHost(host)
+            val v2 = negotiatedV2
+            val upCodec = if (v2) negotiatedCodec else 0
+            // PCM: mono uses 10 ms (960 B), stereo uses 7.5 ms (1440 B, fits one datagram).
+            // Opus: always 10 ms.
+            val upFrameMsX10 = if (!v2) 100 else if (upCodec == 1) 100 else if (channels == 1) 100 else 75
+            val upFlags = if (v2 && upCodec == 1) 0x01 else 0
             // Command word and body must go out in one write: the PC reads channels + source right
             // after the command, and a heartbeat reply slipping between them desyncs the whole
             // control stream (see writeUplinkStart). writeControl reuses the handshake's single write
             // channel and serialises — never openWriteChannel again.
-            if (!writeControl { it.writeUplinkStart(channels, source) }) {
+            if (!writeControl {
+                    if (v2) it.writeUplinkStartV2(channels, source, 2, upFlags, upFrameMsX10, upCodec)
+                    else it.writeUplinkStart(channels, source)
+                }) {
+                pending.closed = true
                 _uplinkPending.remove(pending)
                 Log.w(tag, "uplink request could not be sent source=$source")
                 return 0
             }
 
             val answer = try {
-                withTimeout(5.seconds) { pending.await() }
+                withTimeout(5.seconds) { pending.deferred.await() }
+            } catch (t: TimeoutCancellationException) {
+                // The PC did not answer in time. Keep the closed marker in the FIFO: a late reply
+                // is consumed by it (and ignored) instead of being paired with the next request.
+                pending.closed = true
+                Log.w(tag, "uplink request timed out source=$source")
+                return -2
             } catch (t: CancellationException) {
-                // stop() cancelled the pending request. Report "connection gone" instead of letting
-                // a JobCancellationException reach the UI as the reason text.
+                // Genuine cancellation (stop() or the caller's scope): drop the entry and let it
+                // propagate, so the caller's cancellation handling runs instead of a bogus result.
+                pending.closed = true
                 _uplinkPending.remove(pending)
                 Log.w(tag, "uplink request cancelled source=$source")
-                return -1
+                throw t
             }
             if (answer <= 0) {
                 // Negative encodes the PC's reason: -reason - 1.
@@ -726,6 +961,9 @@ class NetClient(val context: Context) {
                 this.overTcp = overTcp
                 this.host = host
                 this.port = uplinkPort
+                this.v2 = v2
+                this.codec = upCodec
+                this.frameMsX10 = upFrameMsX10
             }
             if (!openUplinkTransport(lane)) {
                 // Tell the PC to drop the renderer it just created if we cannot actually send.
@@ -749,7 +987,7 @@ class NetClient(val context: Context) {
             }
 
             _uplinkLanes[source] = lane
-            Log.i(tag, "uplink ready source=$source id=$answer over ${if (overTcp) "TCP" else "UDP"} port=$uplinkPort")
+            Log.i(tag, "uplink ready source=$source id=$answer over ${if (overTcp) "TCP" else "UDP"} port=$uplinkPort v2=$v2 codec=$upCodec frameMsX10=$upFrameMsX10")
             return answer
         }
     }
@@ -788,6 +1026,9 @@ class NetClient(val context: Context) {
             // the read loop's resend logic (it stops again on the first packet).
             if (receiving) {
                 rearmRegistration()
+                // v2 UDP receiver: send the playback registration immediately instead of waiting
+                // for its standby resend interval, so audio starts right away when receive is on.
+                _mediaReceiver?.requestRegister()
             }
         }
     }
@@ -835,7 +1076,7 @@ class NetClient(val context: Context) {
      * so "receive" cannot work on such a link and the UI must say so instead of staying silent.
      */
     val isUdpUnreachable: Boolean
-        get() = _connectedHost?.let { isLoopbackHost(it) } ?: false
+        get() = _connectedHost?.let { isLoopbackHost(it) && !downlinkTcpSupported } ?: false
 
     /** Host of the most recent connection; null = never connected. */
     @Volatile
@@ -858,10 +1099,13 @@ class NetClient(val context: Context) {
         // the middle of another lane's start request would desynchronise the PC's command reader.
         _uplinkStartMutex.withLock {
             val lane = _uplinkLanes.remove(source) ?: return@withLock
+            // closeLane() zeroes lane.id, so remember the wire id first: checking it afterwards
+            // always saw 0 and the PC only cleaned the lane up after its 3 s uplink timeout.
+            val id = lane.id
             closeLane(lane)
-            if (lane.id > 0 && _tcpSocket != null) {
+            if (id > 0 && _tcpSocket != null) {
                 // Command word and id written together, reusing the handshake write channel.
-                writeControl { it.writeCMDWithInt(CMD.CMD_UPLINK_STOP, lane.id) }
+                writeControl { it.writeCMDWithInt(CMD.CMD_UPLINK_STOP, id) }
             }
         }
     }
@@ -918,6 +1162,22 @@ class NetClient(val context: Context) {
             }
         }
         throw lastError ?: IllegalStateException("udp bind failed")
+    }
+
+    /**
+     * Sends the 24-byte v2 CMD_STATS_REPORT (called about once per second by the sink thread).
+     * Fire-and-forget: non-suspending, one short control write on the IO pool.
+     */
+    fun sendStatsReport(stats: IntArray) {
+        if (!negotiatedV2) {
+            return
+        }
+        val sc = _scope ?: return
+        sc.launch(Dispatchers.IO) {
+            runCatching {
+                writeControl { it.writeStatsReport(stats) }
+            }
+        }
     }
 
     /** Posts one PCM packet. **Non-suspending**, callable directly from a plain thread.
@@ -994,7 +1254,11 @@ class NetClient(val context: Context) {
     private suspend fun openUplinkTransport(lane: UplinkLane): Boolean {
         return try {
             if (lane.overTcp) {
-                val socket = aSocket(selectorManager).tcp().connect(lane.host, lane.port)
+                // Loopback only (adb reverse): a filtered port would otherwise hang the connect
+                // forever while startUplink holds _uplinkStartMutex, blocking the other lane too.
+                val socket = withTimeout(3.seconds) {
+                    aSocket(selectorManager).tcp().connect(lane.host, lane.port)
+                }
                 lane.socket = socket
                 val ch = socket.openWriteChannel()
                 lane.write = ch

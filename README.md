@@ -12,9 +12,15 @@ the local network.
   the phone plays and send it back to the PC.
 
 No cloud, no account, no driver. The Windows agent captures with WASAPI and
-streams raw PCM over UDP; the Android app is Jetpack Compose. Virtual-mic
-injection on Android 12+ works through wireless ADB, Shizuku or root — plain
-playback needs none of them.
+streams 48 kHz stereo audio to the phone; the Android app is Jetpack Compose.
+Virtual-mic injection on Android 12+ works through wireless ADB, Shizuku or
+root — plain playback needs none of them.
+
+Version 0.2.0 adds the **PCM v2** wire protocol (14-byte frame header, per-frame
+sequence/timestamp, jitter buffer, packet-loss concealment, closed-loop
+clock-drift correction) as the default, plus an optional **Opus** codec (10 ms
+frames, VBR ~160 kbps stereo) selected on the PC. Legacy 0.1.1 peers keep
+working through the v1 handshake fallback.
 
 ## Features
 
@@ -22,7 +28,11 @@ playback needs none of them.
 |---|---|
 | Three receive modes | 外放 (speaker/headphones), 麦克风 (virtual mic for other apps), 外放 + 注入 (both) |
 | Two send lanes | 本机麦克风 (real microphone) and 本机外放 (other apps' playback, Android 10+); either or both |
+| Two wire protocols | PCM v2 (default; 14-byte header, jitter buffer + PLC, closed-loop drift control) and PCM v1 legacy (selected on the PC; applies on the next connection) |
+| Audio formats | 48 kHz stereo over the wire; 16-bit default (zero-conversion on the phone), 8-bit low-bandwidth and 24/32-bit/float debug/compat modes; 7.5 ms default frames (5 ms optional; high bit depths auto-fit to stay inside one UDP datagram) |
+| Optional Opus | PC-selected (PCM / Opus, applies after Stop → Start); 10 ms frames; the phone decodes to 16-bit PCM into the same jitter buffer |
 | Low latency | optional direct hardware buffer, adjustable jitter buffer, Wi-Fi high-performance lock |
+| Bidirectional `adb reverse` | TCP 42730 (control), 42731 (v2 downlink), 42732 (uplink) |
 | Injection without root | pair wireless ADB once, or use Shizuku / root; per-app target list and live diagnostics |
 | Everyday controls | floating ball, Quick Settings tile, tray icon, 简体中文 / English |
 | Portable state | `settings.ini` and `audiodrop.log` live next to the exe |
@@ -33,7 +43,7 @@ playback needs none of them.
 |---|---|
 | Windows | 10 / 11, 64-bit. The installer is per-user (no admin). A machine without the VC++ 2015-2022 redistributable needs it installed. |
 | Android | 7.0+ (API 24). 麦克风 injection: Android 12+. 本机外放 capture: Android 10+. |
-| Network | PC and phone on the same LAN or Wi-Fi. Nothing is exposed to the internet. |
+| Network | Same LAN, Wi-Fi or USB tethering (or `adb reverse`). Nothing is exposed to the internet — but see the trusted-network note under [Notes](#notes). |
 
 ## Download
 
@@ -60,6 +70,13 @@ All three are attached to [Releases](https://github.com/sheenling/AudioDrop/rele
 
 The two directions are independent: receiving does not require sending, and
 vice versa.
+
+On the PC's 发送 page you can choose the wire protocol (PCM v2 default or PCM
+v1 legacy), the codec (PCM or Opus), the PCM bit depth and the frame length.
+Codec, bit-depth and frame-length changes apply after Stop → Start; the
+protocol version applies on the next connection. The jitter-buffer slider
+(抖动缓冲, 5–80 ms, default 15 ms) on the phone's 声音 page sets the PCM v2 /
+Opus target and applies on the next connection.
 
 ## The phone modes
 
@@ -93,16 +110,34 @@ in 设置 — otherwise set the PC to `48000 Hz`.
 
 - The installer is **per-user**: it goes to `%LOCALAPPDATA%\Programs\AudioDrop`
   with no UAC prompt. Settings and logs stay in that folder; an old
-  `%APPDATA%\AudioDrop\settings.ini` is migrated on first launch.
+  `%APPDATA%\AudioDrop\settings.ini` is migrated on first launch. Re-running the
+  installer while AudioDrop is running stops with a message — quit from the tray
+  icon first. Uninstalling also removes `settings.ini`, `audiodrop.log` and the
+  shortcuts.
 - Closing the window can minimise to the tray (设置 → 关闭窗口时最小化到托盘),
-  so streaming continues in the background. Quit from the tray icon.
+  so streaming continues in the background. The tray menu has 显示 AudioDrop
+  (show) and 退出 (quit). Only one instance runs; launching the exe again
+  restores the existing window, even from the tray.
+- **Trusted local networks only.** The wire protocol is plaintext with no
+  authentication or encryption: any device on the same network that can reach
+  the port can connect, play the PC's audio and send audio to the PC. Never
+  forward the ports to the internet.
+- **Several phones at once.** One PC serves any number of phones; every phone
+  negotiates its own protocol version and codec, so 0.1.1 phones keep working
+  next to 0.2.0 ones. Phones sending back to the PC appear under 正在接收的手机
+  on the 接收 page.
+- **Bluetooth is not a supported transport** — link over Wi-Fi, USB tethering or
+  `adb reverse`. Bluetooth SCO microphones are not captured; built-in, wired and
+  USB microphones are.
 - 本机外放 uses the screen-capture consent dialog. Calls cannot be captured and
   apps may opt out; 设置 → 扫描应用的外放捕获支持 lists the apps whose audio
   cannot be captured.
 - Android 14+ only allows starting microphone capture from the app itself, not
   from the floating ball.
-- USB tethering works and is the most stable link; `adb reverse` forwards TCP
-  only, so it carries the phone → PC direction and not PC → phone playback.
+- USB tethering works and is the most stable link. `adb reverse` forwards TCP
+  only; forward all three ports (`adb reverse tcp:42730 tcp:42730`,
+  `adb reverse tcp:42731 tcp:42731`, `adb reverse tcp:42732 tcp:42732`) and
+  both directions work over USB.
 
 ## Troubleshooting
 
@@ -110,32 +145,37 @@ in 设置 — otherwise set the PC to `48000 Hz`.
   PC's 状态 page, port `42730`.
 - **No sound in 外放** — check the 接收 switch, 外放音量 and the phone's media
   volume. Low-latency mode falls back automatically when the device refuses it.
+  On v2, check 当前音频信息 on the 声音 page (codec, frame, jitter, late, plc).
 - **注入 did not take effect** — Android 12+? target app re-opened? check the
   诊断 list; some ROMs do not honour audio-policy injection.
-- **Stutter** — raise 预缓冲 on the 声音 page, keep the phone off power saving,
-  and enable Wi-Fi 高性能锁 in 设置.
+- **Stutter** — raise 抖动缓冲 on the 声音 page (or 预缓冲 for legacy PCM v1),
+  keep the phone off power saving, and enable Wi-Fi 高性能锁 in 设置.
 
 More: [docs/usage.md](docs/usage.md).
 
 ## How it works
 
-Commands are little-endian `u32` words over TCP `42730`; playback PCM and its
-4-byte UDP registration share `42730/UDP`; the uplink uses `42732/TCP` and
-`42732/UDP` (registration). Registration datagrams are repeated until audio
-flows, so one lost packet does not silence a lane. See
+Commands are little-endian `u32` words over TCP `42730`. PCM v2 and Opus
+datagrams share a 14-byte header (magic `0x4441`, version 2, flags, sequence,
+48 kHz sample timestamp, payload length ≤ 1440) on UDP `42730`; over `adb
+reverse` the same frames travel on TCP `42731` (2-byte length prefix after the
+playback id). The uplink uses `42732/UDP` (same header on v2) and `42732/TCP`.
+Registration datagrams (4-byte ids) are repeated until audio flows, so one lost
+packet does not silence a lane. Legacy v1 peers use bare PCM datagrams. See
 [docs/design.md](docs/design.md).
 
 ## Build from source
 
-Desktop: Visual Studio 2022, vcpkg, CMake + Ninja. Android: SDK 35, JDK 17.
-The exact commands, the NSIS installer step and the repository layout are in
-[docs/build.md](docs/build.md). The repository ships source only — dependencies
-come from vcpkg and Gradle.
+Desktop: Visual Studio 2022, vcpkg, CMake + Ninja. Android: SDK 35, JDK 17,
+plus the Android NDK only if you want to rebuild the Opus JNI library. The
+exact commands, the NSIS installer step and the repository layout are in
+[docs/build.md](docs/build.md). The repository ships source only (the prebuilt
+Opus `.so` is not committed) — dependencies come from vcpkg and Gradle.
 
 ## Documentation
 
 - [docs/usage.md](docs/usage.md) — every page and control of both apps, injection pairing, troubleshooting
-- [docs/design.md](docs/design.md) — transport, injection and ports
+- [docs/design.md](docs/design.md) — transport, protocol, injection and ports
 - [docs/build.md](docs/build.md) — build from source, repository layout
 
 ## Licence
@@ -144,7 +184,7 @@ Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 AudioDrop is built on [audio-share](https://github.com/mkckr0/audio-share)
 (Apache-2.0): the desktop capture/transport core and the Android app's UI,
-networking and playback code. The injection design references
-[VirtuMic](https://github.com/mc-playground/VirtuMic) and Shellom (MIT) without
-copying code. NOTICE lists the runtime libraries too
-(Shizuku, Kadb, Conscrypt).
+networking and playback code. The injection design references VirtuMic and
+Shellom (MIT) without copying code. NOTICE lists the desktop and Android
+runtime libraries too (Opus, SoX Resampler, HiddenApiBypass, Shizuku, Kadb,
+Conscrypt).

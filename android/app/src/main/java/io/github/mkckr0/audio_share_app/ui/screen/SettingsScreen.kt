@@ -91,8 +91,10 @@ fun SettingsScreen() {
 
     PreferenceScreen(title = context.getString(R.string.label_settings)) {
 
-        // --- Streaming behaviour: reconnect and Wi-Fi power. Both are read by AudioPlayer /
-        // NetClient while a session runs, so flipping them takes effect on the next connect.
+        // --- Streaming behaviour: reconnect and Wi-Fi power are read while a session runs (auto-
+        // reconnect on the next drop, Wi-Fi lock immediately via AudioPlayer's settings collector).
+        // Low-latency mode rebuilds the AudioTrack when a format is announced, so it applies on the
+        // next connect; its hint says so.
         PreferenceCategory(context.getString(R.string.label_streaming)) {
             SwitchPreference(
                 icon = Icons.Default.Refresh,
@@ -613,6 +615,13 @@ fun SettingsScreen() {
             )
             // This row used to have neither intent nor onClick — tapping did nothing and it looked broken.
             var creditsOpen by remember { mutableStateOf(false) }
+            val creditsText = remember(creditsOpen) {
+                if (!creditsOpen) ""
+                else runCatching {
+                    context.assets.open("third_party_licenses.txt")
+                        .bufferedReader().use { it.readText() }
+                }.getOrElse { context.getString(R.string.credits_note) }
+            }
             Preference(
                 icon = Icons.Default.Description,
                 title = context.getString(R.string.label_credits),
@@ -624,13 +633,18 @@ fun SettingsScreen() {
                     onDismissRequest = { creditsOpen = false },
                     title = { Text(context.getString(R.string.label_credits)) },
                     text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(
+                            modifier = Modifier
+                                .heightIn(max = 420.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             Text(
                                 text = context.getString(R.string.label_credits_hint),
                                 style = MaterialTheme.typography.bodySmall,
                             )
                             Text(
-                                text = context.getString(R.string.credits_note),
+                                text = creditsText,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

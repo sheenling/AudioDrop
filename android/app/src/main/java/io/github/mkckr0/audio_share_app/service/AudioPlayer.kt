@@ -61,13 +61,16 @@ import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
 import java.nio.ByteBuffer
 import io.github.mkckr0.audio_share_app.audio.Dsp
 import io.github.mkckr0.audio_share_app.audio.DspSettings
+import io.github.mkckr0.audio_share_app.audio.PlaybackCapture
 import io.github.mkckr0.audio_share_app.inject.InjectRuntime
 import kotlin.time.Duration.Companion.seconds
 
@@ -82,6 +85,14 @@ data class TrackInfo(
     val bufferBytes: Int,
     val lowLatencyRequested: Boolean,
     val lowLatencyActive: Boolean,
+    val codec: String = "pcm",
+    val frameMs: Float = 7.5f,
+    val jitterMs: Int = 0,
+    val late: Int = 0,
+    val plc: Int = 0,
+    val lost: Int = 0,
+    /** Wire PCM bit depth negotiated for v2 (empty = use [encodingName], e.g. legacy v1). */
+    val wireEncoding: String = "",
 ) {
     /** Approximate buffer duration; bufferBytes covers all channels at the given encoding. */
     val bufferMs: Int
@@ -106,6 +117,9 @@ data class TrackInfo(
             else -> "?"
         }
 }
+
+/** Wire PCM sample layout negotiated for v2 (bytes per sample, float or integer, display name). */
+private data class WirePcmFormat(val bytesPerSample: Int, val isFloat: Boolean, val name: String)
 
 @OptIn(UnstableApi::class)
 class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper()) {
@@ -134,6 +148,7 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
             field = value
             // Derive "actually audible" for the side without a controller (the collapsed float ball).
             setPlayingState(value.playWhenReady && value.playbackState == Player.STATE_READY)
+            updateSpeakerMuteYield()
         }
     override fun getState(): State = _state
 
@@ -173,10 +188,29 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
                 Log.w(tag, "track ${if (wantsSpeaker) "play" else "pause"} failed: ${it.message}")
             }
         }
+        updateSpeakerMuteYield()
+    }
+
+    /**
+     * Tells [PlaybackCapture.SpeakerMute] whether our own downlink is audibly using the phone
+     * speaker. STREAM_MUSIC is a global stream: muting it for 本机外放 would also silence our
+     * received audio, so muting yields while this is true and re-applies when it becomes false.
+     */
+    private fun updateSpeakerMuteYield() {
+        val audible = playing && wantsSpeaker
+        PlaybackCapture.SpeakerMute.setDownlinkActive(context.applicationContext, audible)
     }
 
     private var _audioTrack: AudioTrack? = null
     private val audioTrack get() = _audioTrack!!
+
+    // v2 receive path: jitter buffer, blocking-write sink thread, optional Opus decoder.
+    @Volatile
+    private var _jitter: JitterBuffer? = null
+    @Volatile
+    private var _sink: MediaSinkThread? = null
+    @Volatile
+    private var _opusDecoder: OpusCodec.Decoder? = null
 
     /**
      * Adaptive buffer: enabled only on normal (non-low-latency) tracks; shrinks the effective buffer
@@ -207,6 +241,23 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
 
     private val scope: CoroutineScope = MainScope()
     private val retryScope: CoroutineScope = MainScope()
+
+    init {
+        // Wi-Fi lock is the one playback-side switch that can be toggled live without rebuilding the
+        // AudioTrack. Follow the setting while a session is active: toggling it on after connecting
+        // must actually acquire the lock (and off must release it), not wait for a reconnect.
+        scope.launch {
+            context.applicationContext.appSettingsDataStore.data
+                .map { prefs ->
+                    prefs[booleanPreferencesKey(AppSettingsKeys.WIFI_HIGH_PERF)]
+                        ?: context.getBoolean(R.bool.default_wifi_high_perf)
+                }
+                .distinctUntilChanged()
+                .collect { enabled ->
+                    if (_state.playWhenReady) applyWifiLock(enabled)
+                }
+        }
+    }
 
     /**
      * Consecutive automatic reconnect attempts. Reset when a session actually starts again, so a
@@ -329,12 +380,13 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
                 netClient.start(
                     host = host,
                     port = port,
-                    callback = NetClientCallBack()
+                    callback = NetClientCallBack(),
+                    // The uplink borrows this connection: it needs the TCP control channel to ask for a
+                    // slot, and it must not keep its own — a dropped session would otherwise leave two
+                    // half-alive halves. Attach only once the handshake is done: attaching right after
+                    // start() let a lane send CMD_UPLINK_START into the still-running handshake.
+                    onReady = { UplinkController.attachClient(netClient) },
                 )
-                // The uplink borrows this connection: it needs the TCP control channel to ask for a
-                // slot, and it must not keep its own — a dropped session would otherwise leave two
-                // half-alive halves.
-                UplinkController.attachClient(netClient)
                 UplinkController.rememberContext(context)
 
                 // The receive state must NOT be reset here. The old code called
@@ -439,7 +491,11 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
             return
         }
         setReceivingState(on)
+        _jitter?.reset()
         refreshInjectionGate()
+        // Wake the sink out of its idle wait (receiving was off) or its empty-buffer poll so the
+        // toggle applies without waiting for the wait timeout.
+        _sink?.wake()
         netClient.setReceivingAsync(on)
         invalidateState()
     }
@@ -450,6 +506,24 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
         _adaptiveBuffer = null
         _loudnessEnhancer?.let { enhancer -> runCatching { enhancer.release() } }
         _loudnessEnhancer = null
+
+        val sink = _sink
+        _sink = null
+        val jitter = _jitter
+        _jitter = null
+        val decoder = _opusDecoder
+        _opusDecoder = null
+        if (sink != null) {
+            // The sink thread owns both the AudioTrack and the Opus decoder: requestStop() pauses
+            // (wakes a blocking write), then the thread releases the track and closes the decoder
+            // in its finally block when it exits. Closing the decoder here raced the sink's
+            // decode/decodePlc calls (use-after-free of the native OpusDecoder).
+            sink.requestStop()
+            sink.join(300)
+            _audioTrack = null
+            jitter?.reset()
+            return
+        }
         _audioTrack?.let { track ->
             runCatching {
                 track.pause()
@@ -458,6 +532,8 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
             }
         }
         _audioTrack = null
+        jitter?.reset()
+        runCatching { decoder?.close() }
     }
 
     /**
@@ -499,6 +575,354 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
             scale--
         }
         return null
+    }
+
+    /**
+     * v2 sink: pops frames from the jitter buffer at the sound-card pace, decodes Opus when
+     * negotiated, feeds the injection queue and writes 16-bit PCM to the AudioTrack with
+     * WRITE_BLOCKING. One dedicated THREAD_PRIORITY_AUDIO thread; the receiver thread never
+     * touches the AudioTrack.
+     */
+    private inner class MediaSinkThread(
+        private val track: AudioTrack,
+        private val jitter: JitterBuffer,
+        private val decoder: OpusCodec.Decoder?,
+        private val isOpus: Boolean,
+        private val frameFrames: Int,
+        private val pcmFrameBytes: Int,
+        private val wireBytes: Int = 2,
+        private val wireIsFloat: Boolean = false,
+    ) {
+        @Volatile
+        private var running = true
+        private var thread: Thread? = null
+        private val direct = ByteBuffer.allocateDirect(4096).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        private val outPcm = ByteArray(pcmFrameBytes)
+        private val plcPcm = ByteArray(pcmFrameBytes)
+        private val shortBuf = if (isOpus) ShortArray(frameFrames * 2) else ShortArray(0)
+        private var lastPcmLen = 0
+        private var plcGain = 1.0f
+        /** Consecutive concealed frame slots since the last real frame (for the 40 ms PLC cap). */
+        private var missingFrames = 0
+        private val frameNs = ((frameFrames * 1_000_000_000L) / 48_000L).coerceAtLeast(1_000_000L)
+        private var nextDueNs = 0L
+        private var lastOutputNs = 0L
+        private var statsAtNs = 0L
+        /** Monitor the idle (not receiving) branch waits on; see [wake]. */
+        private val wakeLock = java.lang.Object()
+
+        fun start() {
+            thread = Thread({
+                runCatching {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+                }
+                run()
+            }, "audiodrop-sink").apply { start() }
+        }
+
+        /** Stops the loop; pause() wakes a blocking write. The thread releases the track on exit. */
+        fun requestStop() {
+            running = false
+            runCatching { track.pause() }
+            wake()
+        }
+
+        /**
+         * Wakes the loop from its idle wait. Called when receiving is toggled on/off and on stop:
+         * while `receiving` is false the loop used to sleep 2 ms in a loop (~500 wakeups/s for as
+         * long as the phone stayed connected but idle), now it blocks here until this fires.
+         */
+        fun wake() {
+            synchronized(wakeLock) { wakeLock.notifyAll() }
+        }
+
+        fun join(timeoutMs: Long) {
+            thread?.let { t ->
+                if (t !== Thread.currentThread()) {
+                    runCatching { t.join(timeoutMs) }
+                }
+            }
+        }
+
+        private fun samplesToPcm(shorts: ShortArray, sampleCount: Int, maxBytes: Int = pcmFrameBytes): Int {
+            val n = minOf(sampleCount, shorts.size, maxBytes / 2)
+            var q = 0
+            for (i in 0 until n) {
+                val v = shorts[i].toInt()
+                outPcm[q++] = (v and 0xFF).toByte()
+                outPcm[q++] = ((v shr 8) and 0xFF).toByte()
+            }
+            return q
+        }
+
+        private fun fadePcm(gain: Float): Int {
+            var q = 0
+            val n = minOf(lastPcmLen, plcPcm.size) / 2
+            for (i in 0 until n) {
+                val v = ((plcPcm[i * 2].toInt() and 0xFF) or (plcPcm[i * 2 + 1].toInt() shl 8))
+                val f = (v * gain).toInt()
+                outPcm[q++] = (f and 0xFF).toByte()
+                outPcm[q++] = ((f shr 8) and 0xFF).toByte()
+            }
+            return q
+        }
+
+        /**
+         * Converts one wire PCM payload (8/16/24/32-bit or float32, stereo LE) into the 16-bit
+         * PCM buffer shared by AudioTrack and injection. 16-bit is a straight copy; other
+         * depths are converted here so playback and injection stay on one 16-bit path.
+         */
+        private fun convertWirePcm(src: ByteArray, off: Int, len: Int): Int {
+            if (wireBytes == 2 && !wireIsFloat) {
+                val n = minOf(len, outPcm.size)
+                System.arraycopy(src, off, outPcm, 0, n)
+                return n
+            }
+            val samples = when (wireBytes) {
+                1 -> len
+                3 -> len / 3
+                4 -> len / 4
+                else -> len / 2
+            }
+            val n = minOf(samples, outPcm.size / 2)
+            var q = 0
+            for (i in 0 until n) {
+                val s: Int = when (wireBytes) {
+                    1 -> {
+                        val u = src[off + i].toInt() and 0xFF
+                        (u - 128) shl 8
+                    }
+                    3 -> {
+                        val p = off + i * 3
+                        var v = (src[p].toInt() and 0xFF) or
+                            ((src[p + 1].toInt() and 0xFF) shl 8) or
+                            ((src[p + 2].toInt() and 0xFF) shl 16)
+                        v = (v shl 8) shr 8 // sign-extend 24 -> 32
+                        v shr 8
+                    }
+                    4 -> {
+                        val p = off + i * 4
+                        val raw = (src[p].toInt() and 0xFF) or
+                            ((src[p + 1].toInt() and 0xFF) shl 8) or
+                            ((src[p + 2].toInt() and 0xFF) shl 16) or
+                            ((src[p + 3].toInt() and 0xFF) shl 24)
+                        if (wireIsFloat) {
+                            val f = java.lang.Float.intBitsToFloat(raw).coerceIn(-1f, 1f)
+                            Math.round(f * 32767f).coerceIn(-32768, 32767)
+                        } else {
+                            raw shr 16
+                        }
+                    }
+                    else -> 0
+                }
+                outPcm[q++] = (s and 0xFF).toByte()
+                outPcm[q++] = ((s shr 8) and 0xFF).toByte()
+            }
+            return q
+        }
+
+        private fun run() {
+            try {
+                val now0 = System.nanoTime()
+                nextDueNs = now0
+                lastOutputNs = now0
+                statsAtNs = now0
+                while (running) {
+                    if (!receiving) {
+                        jitter.reset()
+                        missingFrames = 0
+                        // Block until setReceiving(true) / requestStop() wakes us (or a 500 ms
+                        // safety timeout) instead of polling every 2 ms for the whole time the
+                        // phone is connected with receiving switched off.
+                        var interrupted = false
+                        synchronized(wakeLock) {
+                            if (running && !receiving) {
+                                try {
+                                    wakeLock.wait(500L)
+                                } catch (_: InterruptedException) {
+                                    interrupted = true
+                                }
+                            }
+                        }
+                        if (interrupted) {
+                            break
+                        }
+                        val resumedAt = System.nanoTime()
+                        nextDueNs = resumedAt
+                        lastOutputNs = resumedAt
+                        continue
+                    }
+                    val missingBefore = jitter.missing
+                    // Once a stream is running poll briefly so gaps/PLC stay on time; before the
+                    // first frame (pre-buffer / PC silent) a longer wait costs nothing because
+                    // push() notifies the lock immediately, and avoids 500 wakeups/s when idle.
+                    val frame = jitter.poll(if (jitter.isStarted()) 2L else 20L)
+                    val now = System.nanoTime()
+                    var pcmLen = 0
+
+                    if (frame != null) {
+                        if (isOpus) {
+                            val dec = decoder
+                            if (dec != null) {
+                                val n = dec.decode(frame.payload, 0, frame.payloadLen, shortBuf, frameFrames)
+                                if (n > 0) {
+                                    pcmLen = samplesToPcm(shortBuf, n * 2)
+                                }
+                            }
+                        } else if (frame.payloadLen > 0) {
+                            pcmLen = convertWirePcm(frame.payload, 0, frame.payloadLen)
+                        }
+                        if (pcmLen > 0) {
+                            System.arraycopy(outPcm, 0, plcPcm, 0, pcmLen)
+                            lastPcmLen = pcmLen
+                            plcGain = 1.0f
+                            missingFrames = 0
+                        }
+                    }
+
+                    if (pcmLen == 0) {
+                        // Conceal only when this frame slot is actually due. Two cases:
+                        //  - jitter.poll saw a gap and advanced nextSeq (missing counter grew):
+                        //    output one PLC/silence slot now, paced to nextDueNs below;
+                        //  - the buffer is briefly empty: wait until one frame period has passed
+                        //    since the last output before emitting concealment.
+                        if (jitter.isActive()) {
+                            val gapSlot = jitter.missing > missingBefore
+                            val due = gapSlot || (now - lastOutputNs >= frameNs)
+                            if (due) {
+                                if (!gapSlot) {
+                                    // Buffer ran dry for a whole frame period: this is a
+                                    // time-based concealment slot. Advance the jitter sequence
+                                    // so a packet arriving right after is not treated as
+                                    // another missing frame (which doubled post-outage delay).
+                                    jitter.noteConcealedSlot()
+                                }
+                                missingFrames++
+                                // After 40 ms of continuous loss output silence; counting missing
+                                // slots (not wall time since last output, which resets every
+                                // concealed frame) is what makes the cap actually trigger.
+                                val gapMs = missingFrames * jitter.frameMs
+                                if (gapMs <= 40f && lastPcmLen > 0) {
+                                    plcGain = maxOf(0.25f, plcGain * 0.85f)
+                                    if (isOpus && decoder != null) {
+                                        val n = decoder.decodePlc(shortBuf, frameFrames)
+                                        pcmLen = if (n > 0) samplesToPcm(shortBuf, n * 2) else fadePcm(plcGain)
+                                    } else {
+                                        pcmLen = fadePcm(plcGain)
+                                    }
+                                } else {
+                                    java.util.Arrays.fill(outPcm, 0, pcmFrameBytes, 0)
+                                    pcmLen = pcmFrameBytes
+                                }
+                            } else {
+                                continue
+                            }
+                        } else {
+                            continue
+                        }
+                    }
+
+                    // Re-anchor when idle (pre-buffer wait or a pause) left the due time in the
+                    // past: without this the first frames after pre-buffering burst into
+                    // AudioTrack and stay buffered there, permanently adding up to the configured
+                    // pre-buffer duration to output latency. A normal write only shifts the due
+                    // time by one frame, so steady-state cadence is untouched.
+                    if (nextDueNs < now - frameNs) {
+                        nextDueNs = now
+                    }
+
+                    // Pace at real time: AudioTrack blocking already throttles speaker output,
+                    // explicit pacing also keeps inject-only and PLC bursts from running ahead.
+                    while (running && System.nanoTime() < nextDueNs) {
+                        val remain = nextDueNs - System.nanoTime()
+                        if (remain > 1_500_000L) {
+                            Thread.sleep((remain / 1_000_000L) - 1)
+                        } else if (remain > 0) {
+                            Thread.yield()
+                        }
+                    }
+                    if (!running) {
+                        break
+                    }
+
+                    if (feedInjection && InjectRuntime.isAttached) {
+                        InjectRuntime.feed(outPcm, 0, pcmLen)
+                    }
+                    if (wantsSpeaker) {
+                        // Audio page → speaker switches. The v2 sink (default PCM v2 and Opus) used
+                        // to write the decoded frame straight to AudioTrack, so the four speaker
+                        // switches only did anything on the legacy v1 path — a silently dead switch
+                        // on the default protocol. Process the 16-bit stereo frame in place AFTER
+                        // injection was fed (the mic path has its own Dsp.mic switches and must
+                        // stay unprocessed here).
+                        if (pcmLen >= 4 && Dsp.speaker.active) {
+                            Dsp.speaker.process(outPcm, pcmLen / 4)
+                        }
+                        direct.clear()
+                        direct.put(outPcm, 0, pcmLen)
+                        direct.flip()
+                        while (direct.hasRemaining() && running) {
+                            val written = runCatching {
+                                track.write(direct, direct.remaining(), AudioTrack.WRITE_BLOCKING)
+                            }.getOrElse { t ->
+                                Log.w(tag, "v2 track.write failed: ${t.message}")
+                                -1
+                            }
+                            if (written < 0) {
+                                droppedBytes += direct.remaining()
+                                break
+                            }
+                            if (written == 0) {
+                                Thread.sleep(1)
+                            }
+                        }
+                    }
+
+                    lastOutputNs = System.nanoTime()
+                    nextDueNs += frameNs
+                    if (nextDueNs < lastOutputNs - 100_000_000L) {
+                        nextDueNs = lastOutputNs
+                    }
+
+                    if (lastOutputNs - statsAtNs >= 1_000_000_000L) {
+                        statsAtNs = lastOutputNs
+                        val bufferedDeci = jitter.bufferedDeciMs()
+                        val buffered = bufferedDeci / 10
+                        val late = jitter.late
+                        val plc = jitter.plc
+                        val lost = jitter.missing
+                        // Field 0 is buffered ms in tenths (PC drift loop); field 5 is the
+                        // configured jitter target ms. Old PCs only store these; old phones send
+                        // 0 in field 5, which disables the PC drift controller.
+                        netClient.sendStatsReport(
+                            intArrayOf(bufferedDeci, jitter.jitterUs, late, plc, lost, jitter.targetMs)
+                        )
+                        scope.launch {
+                            AudioPlayer.trackInfo = AudioPlayer.trackInfo?.copy(
+                                jitterMs = buffered,
+                                late = late,
+                                plc = plc,
+                                lost = lost,
+                            )
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                // An exception ends the loop for good: record that so nothing waits on `running`.
+                running = false
+                Log.w(tag, "v2 sink stopped: ${t.javaClass.simpleName}: ${t.message}")
+            } finally {
+                // Owned release: the main thread never releases this track or this decoder
+                // concurrently. Always release, even when the loop exited through the catch: an
+                // unreleased AudioTrack held the audio focus and an output device until GC, and
+                // the decoder must be closed on the thread that used it.
+                runCatching { track.pause() }
+                runCatching { track.stop() }
+                runCatching { track.release() }
+                Log.i(tag, "v2 sink track released")
+                runCatching { decoder?.close() }
+            }
+        }
     }
 
     inner class NetClientCallBack : NetClient.Callback {
@@ -624,7 +1048,12 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
             // minimal buffer — at 10x it is no longer a low-latency track, just a big buffer wearing
             // the LOW_LATENCY name with worse latency than a plain 1x. The multiple therefore applies
             // only to the fallback normal track, where a larger buffer genuinely absorbs jitter.
-            val track = if (lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // A built low-latency track only counts when Android really kept it on the fast path
+            // (getPerformanceMode() == LOW_LATENCY). Some devices accept the builder request but
+            // silently hand back a normal track; keeping that track ignored bufferScale and the
+            // adaptive buffer (they are only enabled on a normal track) while the 声音 page honestly
+            // showed "fallback". Release it and build the real normal fallback instead.
+            val lowLatencyCandidate = if (lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 runCatching {
                     AudioTrack.Builder()
                         .setAudioAttributes(attributes)
@@ -643,17 +1072,19 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
             } else {
                 null
             }
-            // `track != null` only means the builder accepted the request. Android is allowed to
-            // hand back a normal track anyway (the fast path is not guaranteed), so the real answer
-            // is read back with getPerformanceMode() — otherwise the Audio page could claim "enabled"
-            // on a device that silently routed through the mixer.
-            val usedLowLatency = track != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                runCatching { track.performanceMode }.getOrDefault(AudioTrack.PERFORMANCE_MODE_NONE) ==
+            val lowLatencyGranted = lowLatencyCandidate != null &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                runCatching { lowLatencyCandidate.performanceMode }
+                    .getOrDefault(AudioTrack.PERFORMANCE_MODE_NONE) ==
                 AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
-            if (track != null && !usedLowLatency) {
-                Log.w(tag, "low-latency track granted, but the system chose a normal path")
+            if (lowLatencyCandidate != null && !lowLatencyGranted) {
+                Log.w(tag, "low-latency track granted, but the system chose a normal path; rebuilding normal track")
+                runCatching { lowLatencyCandidate.release() }
             }
-            // Only build the fallback when the low-latency track was not accepted. The old code
+            val track = if (lowLatencyGranted) lowLatencyCandidate else null
+            // `track != null` now means the fast path is really active.
+            val usedLowLatency = track != null
+            // Only build the fallback when the low-latency track was not granted. The old code
             // built it unconditionally and then never used it when `track != null`: every
             // reconnect left a second AudioTrack to the garbage collector, and until that
             // finalizer ran the process held two native tracks for one stream.
@@ -779,6 +1210,183 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
             initPrebuffer()
         }
 
+        /** v2 format: 48 kHz / stereo with negotiated bit depth, frame length and codec. */
+        override suspend fun onReceiveFormatV2(format: Client.AudioFormat) {
+            formatAccepted = true
+            val isOpus = format.codec == Client.AudioFormat.Codec.CODEC_OPUS
+            val codecName = if (isOpus) "opus" else "pcm"
+            // PCM bit depth chosen on the PC. Opus always decodes to 16-bit PCM, so the wire
+            // format only applies to codec == PCM. The phone still writes 16-bit AudioTrack
+            // and feeds 16-bit to injection; other depths are converted in the sink thread.
+            val wireEncoding = if (isOpus) {
+                WirePcmFormat(2, false, "16-bit")
+            } else {
+                when (format.encoding) {
+                    Client.AudioFormat.Encoding.ENCODING_PCM_8BIT -> WirePcmFormat(1, false, "8-bit")
+                    Client.AudioFormat.Encoding.ENCODING_PCM_24BIT -> WirePcmFormat(3, false, "24-bit")
+                    Client.AudioFormat.Encoding.ENCODING_PCM_32BIT -> WirePcmFormat(4, false, "32-bit")
+                    Client.AudioFormat.Encoding.ENCODING_PCM_FLOAT -> WirePcmFormat(4, true, "float32")
+                    else -> WirePcmFormat(2, false, "16-bit")
+                }
+            }
+            val frameMsX10 = if (isOpus) 100 else if (format.frameMsX10 > 0) format.frameMsX10 else 75
+            val frameMs = frameMsX10 / 10f
+            val frameFrames = if (isOpus) 480 else 48000 * frameMsX10 / 10000
+            Log.i(tag, "v2 format codec=$codecName encoding=${wireEncoding.name} frameMs=$frameMs frames=$frameFrames")
+            releaseTrack()
+
+            val trackEncoding = AudioFormat.ENCODING_PCM_16BIT
+            InjectRuntime.setSourceFormat(trackEncoding, 2, 48000)
+            droppedBytes = 0
+
+            val minBufferSize = AudioTrack.getMinBufferSize(
+                48000, AudioFormat.CHANNEL_OUT_STEREO, trackEncoding
+            )
+            if (minBufferSize <= 0) {
+                Log.e(tag, "v2 getMinBufferSize=$minBufferSize")
+                failPlayback(context.getString(R.string.label_unsupported_format))
+                return
+            }
+
+            val audioConfig = context.audioConfigDataStore.data.first()
+            val bufferScale =
+                (audioConfig[floatPreferencesKey(AudioConfigKeys.BUFFER_SCALE)] ?: context.getFloat(
+                    R.string.default_buffer_scale
+                )).toInt().coerceAtLeast(1)
+            val lowLatency = context.appSettingsDataStore.data.first()[
+                booleanPreferencesKey(AppSettingsKeys.LOW_LATENCY)
+            ] ?: context.getBoolean(R.bool.default_low_latency)
+
+            val attributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
+                        setSpatializationBehavior(AudioAttributes.SPATIALIZATION_BEHAVIOR_NEVER)
+                    }
+                }
+                .build()
+            val audioFormat = AudioFormat.Builder()
+                .setEncoding(trackEncoding)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                .setSampleRate(48000)
+                .build()
+
+            // Same rule as the v1 path: only take the low-latency builder result when Android
+            // actually kept PERFORMANCE_MODE_LOW_LATENCY. Otherwise release it and use the normal
+            // fallback built with bufferScale, so the buffer slider is not silently ignored.
+            val lowLatencyCandidate = if (lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    AudioTrack.Builder()
+                        .setAudioAttributes(attributes)
+                        .setAudioFormat(audioFormat)
+                        .setBufferSizeInBytes(minBufferSize)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                        .build()
+                }.onFailure { Log.w(tag, "v2 low-latency track refused: ${it.message}") }
+                    .getOrNull()
+                    ?.takeIf { it.state == AudioTrack.STATE_INITIALIZED }
+            } else {
+                null
+            }
+            val lowLatencyGranted = lowLatencyCandidate != null &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                runCatching { lowLatencyCandidate.performanceMode }
+                    .getOrDefault(AudioTrack.PERFORMANCE_MODE_NONE) ==
+                AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
+            if (lowLatencyCandidate != null && !lowLatencyGranted) {
+                Log.w(tag, "v2 low-latency track granted, but the system chose a normal path; rebuilding normal track")
+                runCatching { lowLatencyCandidate.release() }
+            }
+            val lowLatencyTrack = if (lowLatencyGranted) lowLatencyCandidate else null
+            val track = lowLatencyTrack ?: buildTrackWithBufferFallback(
+                attributes, audioFormat, minBufferSize, bufferScale
+            ) ?: run {
+                failPlayback(context.getString(R.string.label_unsupported_format))
+                return
+            }
+            _audioTrack = track
+            _adaptiveBuffer = null
+
+            val stored = audioConfig[floatPreferencesKey(AudioConfigKeys.VOLUME)]
+                ?: context.getFloat(R.string.default_volume)
+            track.setVolume(_uiVolume ?: stored)
+
+            val loudnessEnhancerGain =
+                (audioConfig[floatPreferencesKey(AudioConfigKeys.LOUDNESS_ENHANCER)]
+                    ?: context.getFloat(R.string.default_loudness_enhancer)).toInt()
+            if (loudnessEnhancerGain > 0) {
+                runCatching {
+                    _loudnessEnhancer = LoudnessEnhancer(track.audioSessionId)
+                    loudnessEnhancer?.setTargetGain(loudnessEnhancerGain)
+                    loudnessEnhancer?.setEnabled(true)
+                }.onFailure {
+                    Log.w(tag, "v2 LoudnessEnhancer unavailable: ${it.message}")
+                    _loudnessEnhancer = null
+                }
+            }
+            val effectiveLowLatency = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                runCatching { track.performanceMode }.getOrDefault(AudioTrack.PERFORMANCE_MODE_NONE) ==
+                AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
+
+            _opusDecoder?.close()
+            _opusDecoder = null
+            if (isOpus) {
+                if (!OpusCodec.isAvailable(context)) {
+                    failPlayback(context.getString(R.string.label_unsupported_format))
+                    return
+                }
+                val dec = runCatching { OpusCodec.Decoder(48000, 2) }.getOrNull()
+                if (dec == null) {
+                    failPlayback(context.getString(R.string.label_unsupported_format))
+                    return
+                }
+                _opusDecoder = dec
+            }
+
+            val pcmFrameBytes = frameFrames * 2 * 2
+            val jitterTarget = (audioConfig[floatPreferencesKey(AudioConfigKeys.JITTER_MS)]
+                ?: context.getFloat(R.string.default_jitter_ms)).toInt().coerceIn(5, 80)
+            // Keep at least 20 ms of headroom above the configured target so the PC's
+            // drift controller can see overfill even when the target is at the 80 ms top end.
+            val jitterMaxMs = (jitterTarget + 20).coerceIn(80, 120)
+            val jitter = JitterBuffer(frameMs, jitterTarget, jitterMaxMs)
+            _jitter = jitter
+            val sink = MediaSinkThread(track, jitter, _opusDecoder, isOpus, frameFrames, pcmFrameBytes,
+                wireEncoding.bytesPerSample, wireEncoding.isFloat)
+            _sink = sink
+
+            val actualBufferBytes = runCatching { track.bufferSizeInFrames * 4 }
+                .getOrDefault(minBufferSize * bufferScale)
+            trackInfo = TrackInfo(
+                encoding = trackEncoding,
+                channels = 2,
+                sampleRate = 48000,
+                bufferBytes = actualBufferBytes,
+                lowLatencyRequested = lowLatency,
+                lowLatencyActive = effectiveLowLatency,
+                codec = codecName,
+                frameMs = frameMs,
+                jitterMs = jitterTarget,
+                wireEncoding = wireEncoding.name,
+            )
+            if (wantsSpeaker) {
+                track.play()
+            } else {
+                track.pause()
+            }
+            sink.start()
+        }
+
+        override fun onReceiveV2Frame(payload: ByteArray, offset: Int, length: Int, header: FrameHeader) {
+            val jitter = _jitter
+            if (jitter == null) {
+                return
+            }
+            jitter.push(header.seq, header.ts, header.flags, payload, offset, length)
+        }
+
         override suspend fun onPlaybackStarted() {
             reconnectAttempts.set(0)
             _state = state.buildUpon()
@@ -817,6 +1425,8 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
             Log.w(tag, "playback stopped: $reason")
             formatAccepted = false
             netClient.stop()
+            // Same as the pause path: a stopped client must not stay attached for the uplink to borrow.
+            UplinkController.attachClient(null)
             releaseWifiLock()
             releaseTrack()
             trackInfo = null
@@ -905,7 +1515,7 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
                     Log.i(tag, "prebuffer filled: ${prebufferedBytes} bytes")
                     while (prebuffer.isNotEmpty()) {
                         val chunk = prebuffer.removeFirst()
-                        writeTrack(chunk, 0, chunk.size)
+                        writeSpeakerChunk(chunk, 0, chunk.size)
                     }
                     prebuffer.clear()
                     prebufferedBytes = 0
@@ -935,6 +1545,29 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
                 }
             }
             writeTrack(audioData, audioData.remaining())
+        }
+
+        /**
+         * Speaker path for buffered chunks (legacy v1 pre-buffer flush). The normal v1 packet path
+         * above applies Dsp.speaker, but the pre-buffer flush wrote raw chunks directly and skipped
+         * the DSP for the whole pre-buffered prefix. Same conversion rules as toWorkFormat.
+         */
+        private suspend fun writeSpeakerChunk(bytes: ByteArray, offset: Int, length: Int) {
+            val track = _audioTrack ?: return
+            if (Dsp.speaker.active && length > 0) {
+                val encoding = track.format.encoding
+                val channels = track.format.channelCount
+                val work = toWorkFormat(ByteBuffer.wrap(bytes, offset, length), encoding, channels)
+                if (work != null) {
+                    Dsp.speaker.process(work, work.size / 4)
+                    val back = fromWorkFormat(work, encoding, channels)
+                    if (back != null) {
+                        writeTrack(back, 0, back.size)
+                        return
+                    }
+                }
+            }
+            writeTrack(bytes, offset, length)
         }
 
         /**
@@ -1157,8 +1790,18 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
                     val text = reason.orEmpty()
                     log(text)
                     AudioPlayer.message = text
+                    // The drop is final: tear the session down like the pause path (netClient.stop()
+                    // already ran above), so the AudioTrack, the Wi-Fi lock, the receive state and
+                    // the uplink's borrowed connection do not outlive the connection.
+                    UplinkController.attachClient(null)
+                    releaseWifiLock()
+                    releaseTrack()
+                    trackInfo = null
+                    setReceivingState(false)
+                    netClient.resetReceivingIntent()
                     _state = state.buildUpon()
                         .setPlayWhenReady(false, PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+                        .setPlaybackState(Player.STATE_IDLE)
                         .build()
                     invalidateState()
                     return@launch
@@ -1191,10 +1834,11 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
                 netClient.start(
                     host = host,
                     port = port,
-                    callback = NetClientCallBack()
+                    callback = NetClientCallBack(),
+                    // Auto-reconnect: the uplink re-borrows the connection once the new handshake is
+                    // done (onError already detached the dead one).
+                    onReady = { UplinkController.attachClient(netClient) },
                 )
-                // Auto-reconnect produced a new connection; the uplink must re-borrow it (onError already detached).
-                UplinkController.attachClient(netClient)
             }
         }
     }
@@ -1214,14 +1858,18 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
 
     /**
      * Settings → Wi-Fi high-performance lock. `WIFI_MODE_FULL_HIGH_PERF` keeps the radio out of power save while the
-     * screen is off, which is exactly when the jitter spikes. The switch is read when playback
-     * starts, so turning it off takes effect on the next start.
+     * screen is off, which is exactly when the jitter spikes. Read at playback start and followed
+     * live while a session is active (see the init collector), so toggling it after connecting
+     * acquires/releases the lock immediately. [enabledOverride] skips the DataStore read for that
+     * live path.
      */
     @Suppress("DEPRECATION")
-    private suspend fun applyWifiLock() {
-        val settings = context.appSettingsDataStore.data.first()
-        val enabled = settings[booleanPreferencesKey(AppSettingsKeys.WIFI_HIGH_PERF)]
-            ?: context.getBoolean(R.bool.default_wifi_high_perf)
+    private suspend fun applyWifiLock(enabledOverride: Boolean? = null) {
+        val enabled = enabledOverride ?: run {
+            val settings = context.appSettingsDataStore.data.first()
+            settings[booleanPreferencesKey(AppSettingsKeys.WIFI_HIGH_PERF)]
+                ?: context.getBoolean(R.bool.default_wifi_high_perf)
+        }
         if (!enabled) {
             releaseWifiLock()
             return

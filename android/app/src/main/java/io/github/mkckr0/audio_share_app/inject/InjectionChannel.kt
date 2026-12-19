@@ -48,6 +48,7 @@ enum class Channel(val prefValue: String) {
 object InjectionChannel {
 
     private const val TAG = "InjectChannel"
+    private const val SHIZUKU_REQUEST_CODE = 1001
 
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -136,7 +137,14 @@ object InjectionChannel {
     private var starting = false
 
     suspend fun start(context: Context, channel: Channel): Result<Unit> = withContext(Dispatchers.IO) {
-        if (InjectRuntime.state == InjectRuntime.State.READY) {
+        // WAITING is the normal steady state (the writer flips READY to WAITING as soon as its
+        // queue is empty, i.e. whenever the PC is not streaming), and isAttached covers the window
+        // before the writer first runs. Only checking READY let a second tap launch a second
+        // `am instrument --no-restart` for the same process.
+        if (InjectRuntime.state == InjectRuntime.State.READY ||
+            InjectRuntime.state == InjectRuntime.State.WAITING ||
+            InjectRuntime.isAttached
+        ) {
             return@withContext Result.success(Unit)
         }
         if (starting) {
@@ -174,18 +182,50 @@ object InjectionChannel {
             Log.i(TAG, "wireless: $cmd")
             val result = session.shell(cmd)
             Log.i(TAG, "instrument launched exit=${result.exitCode} out=${result.output} err=${result.errorOutput}")
+            if (result.exitCode != 0) {
+                // e.g. `setsid`/`nohup` missing or the shell refused: say why instead of waiting
+                // out the full awaitReady timeout with only a generic message.
+                val detail = result.errorOutput.ifBlank { result.output }.trim()
+                throw IllegalStateException(
+                    "无法通过无线 ADB 启动注入（exit=${result.exitCode}）" +
+                        if (detail.isEmpty()) "" else ": $detail"
+                )
+            }
         } finally {
             runCatching { session.close() }
         }
     }
 
-    private fun startShizuku(context: Context) {
+    private suspend fun startShizuku(context: Context) {
         if (!isShizukuAvailable()) {
             throw IllegalStateException("Shizuku 没在运行：请先打开 Shizuku 应用")
         }
         if (!isShizukuGranted()) {
-            runCatching { rikka.shizuku.Shizuku.requestPermission(1001) }
-            throw IllegalStateException("还没有授权 Shizuku：请在弹窗里点「允许」，然后重试")
+            // Request and wait for the answer on the Shizuku popup. The old code threw at once, so
+            // the first tap could never succeed even after the user tapped "Allow" in the dialog
+            // that had just appeared — a second tap was always required. The result listener ends
+            // the wait immediately on both answers; polling is only a fallback for ROMs that drop
+            // the callback.
+            val answer = java.util.concurrent.atomic.AtomicInteger(Int.MIN_VALUE)
+            val listener = rikka.shizuku.Shizuku.OnRequestPermissionResultListener { code, grant ->
+                if (code == SHIZUKU_REQUEST_CODE) answer.set(grant)
+            }
+            runCatching { rikka.shizuku.Shizuku.addRequestPermissionResultListener(listener) }
+            try {
+                runCatching { rikka.shizuku.Shizuku.requestPermission(SHIZUKU_REQUEST_CODE) }
+                var waited = 0
+                while (waited < 30_000 && answer.get() == Int.MIN_VALUE &&
+                    !isShizukuGranted() && isShizukuAvailable()
+                ) {
+                    delay(100)
+                    waited += 100
+                }
+            } finally {
+                runCatching { rikka.shizuku.Shizuku.removeRequestPermissionResultListener(listener) }
+            }
+            if (!isShizukuGranted()) {
+                throw IllegalStateException("还没有授权 Shizuku：请在弹窗里点「允许」，然后重试")
+            }
         }
         val cmd = detachedInstrumentationCommand(context.packageName)
         Log.i(TAG, "shizuku: $cmd")
@@ -238,9 +278,17 @@ object InjectionChannel {
             val waiter = Thread({
                 exit[0] = runCatching { process.waitFor() }.getOrDefault(-1)
             }, "su-wait").apply { isDaemon = true; start() }
-            waiter.join(3_000)
+            // A Magisk/KernelSU "Grant superuser?" prompt keeps `su` alive until answered. Wait up
+            // to 15 s for that answer: the old 3 s give-up returned long before awaitReady's own
+            // 15 s timeout, so a slow tap on the prompt produced a failure message while injection
+            // actually started afterwards. If su is still alive, leave it; awaitReady keeps
+            // waiting for the instrumentation. If it exited non-zero after being alive for a while,
+            // the prompt was denied — do not try the second form (it would prompt all over again).
+            val startedAt = System.nanoTime()
+            waiter.join(15_000)
+            val aliveMs = (System.nanoTime() - startedAt) / 1_000_000
             if (exit[0] == Int.MIN_VALUE) {
-                Log.i(TAG, "root: su still alive after 3 s; leaving it to finish (permission prompt?)")
+                Log.i(TAG, "root: su still alive after 15 s; leaving it to finish (permission prompt?)")
                 return
             }
             drain.join(500)
@@ -248,6 +296,10 @@ object InjectionChannel {
             if (text.isNotEmpty()) Log.i(TAG, "root: su output: $text")
             if (exit[0] == 0) return
             lastError = text.ifBlank { "su 退出码 ${exit[0]}" }
+            if (aliveMs >= 2_000) {
+                Log.w(TAG, "root: su exited ${exit[0]} after ${aliveMs} ms (prompt denied?): $lastError")
+                throw IllegalStateException("root 启动失败: $lastError")
+            }
             Log.w(TAG, "root: ${attempt.joinToString(" ")} failed ($lastError); trying the next form")
         }
         throw IllegalStateException("root 启动失败: $lastError")

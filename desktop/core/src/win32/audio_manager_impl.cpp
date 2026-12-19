@@ -33,8 +33,36 @@
 #include <Audioclient.h>
 #include <Audiopolicy.h>
 #include <timeapi.h>
+#include <avrt.h>
+
+#include "pcm_v2.hpp"
 
 #pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "avrt.lib")
+
+namespace {
+struct MmcssGuard {
+    HANDLE handle = nullptr;
+    MmcssGuard(const wchar_t* name, DWORD* task)
+    {
+        handle = AvSetMmThreadCharacteristicsW(name, task);
+        if (!handle) {
+            spdlog::warn("AvSetMmThreadCharacteristicsW({}) failed: {}", wchars_to_mbs(name), GetLastError());
+        }
+    }
+    ~MmcssGuard()
+    {
+        if (handle) {
+            AvRevertMmThreadCharacteristics(handle);
+        }
+    }
+};
+
+struct TimePeriodGuard {
+    TimePeriodGuard() { timeBeginPeriod(1); }
+    ~TimePeriodGuard() { timeEndPeriod(1); }
+};
+} // namespace
 
 using namespace io::github::mkckr0::audio_share_app::pb;
 
@@ -95,7 +123,8 @@ struct fmt::formatter<WAVEFORMATEX> : fmt::formatter<std::string_view> {
     }
 };
 
-static void set_format(std::shared_ptr<AudioFormat>& _format, PWAVEFORMATEX pFormat);
+static void set_format(std::shared_ptr<AudioFormat>& _format, PWAVEFORMATEX pFormat,
+                       const audio_manager::wire_pcm_format_t& wire);
 static std::string get_device_name(IPropertyStore* pProp);
 
 namespace detail {
@@ -119,6 +148,8 @@ void audio_manager::do_loopback_recording(std::shared_ptr<network_manager> netwo
     spdlog::info("endpoint_id: {}", config.endpoint_id);
     spdlog::info("capture source: {}", config.loopback ? "render endpoint (loopback)" : "recording endpoint (input)");
 
+    DWORD mmcss_task = 0;
+    MmcssGuard mmcss(L"Capture", &mmcss_task);
     HRESULT hr;
 
     const EDataFlow data_flow = config.loopback ? eRender : eCapture;
@@ -172,6 +203,10 @@ void audio_manager::do_loopback_recording(std::shared_ptr<network_manager> netwo
     }
     spdlog::info("default mix format:\n{}", *pMixFormat);
 
+    // v2: always capture the device's native mix format (shared-mode loopback only accepts it) and
+    // let the PC-side framer convert to fixed 48 kHz / 16-bit / stereo. The old encoding/channels/
+    // sample_rate selections in settings.ini are kept only for v1 compatibility and intentionally
+    // ignored by the capture path.
     wil::unique_cotaskmem_ptr<WAVEFORMATEX> pCaptureFormat;
     if (pMixFormat->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
         pCaptureFormat.reset((PWAVEFORMATEX)CoTaskMemAlloc(sizeof(WAVEFORMATEXTENSIBLE)));
@@ -179,118 +214,56 @@ void audio_manager::do_loopback_recording(std::shared_ptr<network_manager> netwo
     } else {
         pCaptureFormat = wil::make_unique_cotaskmem<WAVEFORMATEX>(*pMixFormat);
     }
-    
-    if (config.encoding == encoding_t::encoding_invalid) {
-        spdlog::error("invalid encoding");
-        set_capture_error("the requested sample format is not valid");
-        return;
-    } else if (config.encoding != encoding_t::encoding_default) {
-        if (pCaptureFormat->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
-            ((PWAVEFORMATEXTENSIBLE)pCaptureFormat.get())->SubFormat = config.encoding == encoding_t::encoding_f32 ? KSDATAFORMAT_SUBTYPE_IEEE_FLOAT : KSDATAFORMAT_SUBTYPE_PCM;
-        } else {
-            pCaptureFormat->wFormatTag = config.encoding == encoding_t::encoding_f32 ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
-        }
-        switch (config.encoding) {
-        case encoding_t::encoding_f32:
-            pCaptureFormat->wBitsPerSample = 32;
-            break;
-        case encoding_t::encoding_s8:
-            pCaptureFormat->wBitsPerSample = 8;
-            break;
-        case encoding_t::encoding_s16:
-            pCaptureFormat->wBitsPerSample = 16;
-            break;
-        case encoding_t::encoding_s24:
-            pCaptureFormat->wBitsPerSample = 24;
-            break;
-        case encoding_t::encoding_s32:
-            pCaptureFormat->wBitsPerSample = 32;
-            break;
-        default:
-            break;
-        }
-        if (pCaptureFormat->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
-            ((PWAVEFORMATEXTENSIBLE)pCaptureFormat.get())->Samples.wValidBitsPerSample = pCaptureFormat->wBitsPerSample;
-        }
-    }
-    if (config.channels) {
-        pCaptureFormat->nChannels = config.channels;
-    }
-    pCaptureFormat->nBlockAlign = pCaptureFormat->wBitsPerSample * pCaptureFormat->nChannels / 8;
-    if (config.sample_rate) {
-        pCaptureFormat->nSamplesPerSec = config.sample_rate;
-    }
-    pCaptureFormat->nAvgBytesPerSec = pCaptureFormat->nSamplesPerSec * pCaptureFormat->nBlockAlign;
+    spdlog::info("capture format (native mix):\n{}", *pCaptureFormat);
 
-    spdlog::info("request capture format:\n{}", *pCaptureFormat);
-
-    // Recorded for the UI when the device rejects the explicitly selected encoding/channels/rate.
-    // WASAPI shared-mode loopback only accepts the device mix format (system limit); without
-    // this note the fallback would be silent and look like a bug.
-    std::string requested_note;
-    if (config.encoding != encoding_t::encoding_default || config.channels || config.sample_rate) {
-        std::string channels_text = std::to_string(pCaptureFormat->nChannels) + "ch";
-        if (pCaptureFormat->nChannels == 1) {
-            channels_text = "mono";
-        } else if (pCaptureFormat->nChannels == 2) {
-            channels_text = "stereo";
-        }
-        requested_note = fmt::format("{} Hz / {} / {} bit",
-            pCaptureFormat->nSamplesPerSec, channels_text, pCaptureFormat->wBitsPerSample);
-    }
-    if (requested_note.empty()) {
-        // Everything set to "follow device" should not reach the fallback branch; avoid empty parens if it does.
-        requested_note = fmt::format("{} Hz / {} ch / {} bit",
-            pCaptureFormat->nSamplesPerSec, pCaptureFormat->nChannels, pCaptureFormat->wBitsPerSample);
-    }
-
-    // check format is valid
-    wil::unique_cotaskmem_ptr<WAVEFORMATEX> pClosestMatchFormat;
-    hr = pAudioClient->IsFormatSupported(AUDCLNT_SHAREMODE_SHARED, pCaptureFormat.get(), wil::out_param(pClosestMatchFormat));
-    if (hr == AUDCLNT_E_UNSUPPORTED_FORMAT) {
-        // Shared mode always accepts the endpoint's mix format, but it may reject a converted one —
-        // microphones in particular only offer their native format. Falling back keeps the capture
-        // thread alive; returning here used to look like "running but no audio" in the UI.
-        spdlog::warn("the requested capture format is not supported, using the device mix format");
-        if (pMixFormat->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
-            pCaptureFormat.reset((PWAVEFORMATEX)CoTaskMemAlloc(sizeof(WAVEFORMATEXTENSIBLE)));
-            std::memcpy(pCaptureFormat.get(), pMixFormat.get(), sizeof(WAVEFORMATEXTENSIBLE));
-        } else {
-            pCaptureFormat = wil::make_unique_cotaskmem<WAVEFORMATEX>(*pMixFormat);
-        }
-        {
-            // Keep the network/UI threads from Serializing a half-written format mid-set.
-            std::lock_guard<std::mutex> lock(_format_mutex);
-            set_format(_format, pCaptureFormat.get());
-        }
-        set_format_notice(fmt::format(
-            "The requested format ({}) is not supported in shared mode; using the device mix format ({} Hz / {} ch / {} bit)",
-            requested_note, pCaptureFormat->nSamplesPerSec, pCaptureFormat->nChannels, pCaptureFormat->wBitsPerSample));
-    }
-    else if (hr == S_FALSE) {
-        spdlog::warn("the specified capture format is not supported, using a similar format");
-        pCaptureFormat = std::move(pClosestMatchFormat);
-        set_format_notice(fmt::format(
-            "The requested format ({}) is not supported exactly; using the closest match ({} Hz / {} ch / {} bit)",
-            requested_note, pCaptureFormat->nSamplesPerSec, pCaptureFormat->nChannels, pCaptureFormat->wBitsPerSample));
-    }
-    else if (hr == S_OK) {
-        spdlog::info("the specified capture format is supported");
-    }
-    else {
-        spdlog::error("IsFormatSupported failed hr={} error={}", hr, str_win_err(HRESULT_CODE(hr)));
-        set_capture_error(str_win_err(HRESULT_CODE(hr)));
-        return;
-    }
-
+    // The effective wire format follows the bit-depth setting; higher depths auto-shortening
+    // frame length are reported in the notice and log below.
+    const auto wire_sel = audio_manager::wire_pcm_format(config.encoding);
+    const auto wire = config.codec == codec_t::codec_opus
+                          ? audio_manager::wire_pcm_format(audio_manager::encoding_t::encoding_s16)
+                          : wire_sel;
+    const int eff_frame_ms_x10 = config.codec == codec_t::codec_opus
+                                     ? 100
+                                     : pcm_v2::fit_frame_ms_x10(wire.bits, wire.is_float, 2,
+                                                                config.frame_ms_x10, 48000);
     {
         std::lock_guard<std::mutex> lock(_format_mutex);
-        set_format(_format, pCaptureFormat.get());
+        set_format(_format, pCaptureFormat.get(), wire);
     }
-    // Deliberately NOT setting _format_ready here: the negotiated format is only a request and
-    // the device may still reject Initialize (exclusive mode, unplugged). Setting it early lets
-    // the phone build a track, send cmd_start_play, and receive zero bytes — connected but
-    // silent. Only a successful Start() sets it (see bottom of file).
+    {
+        const char* codec_name = config.codec == codec_t::codec_opus ? "Opus" : "PCM";
+        const int notice_bits = config.codec == codec_t::codec_opus ? 16 : wire.bits;
+        set_format_notice(fmt::format(
+            "设备原生格式 {} Hz / {} ch / {} bit → 已转换为 48 kHz / {}-bit / 立体声（{}） / "
+            "native format converted to 48000 Hz / {}-bit / stereo ({})",
+            pCaptureFormat->nSamplesPerSec, pCaptureFormat->nChannels, pCaptureFormat->wBitsPerSample,
+            notice_bits, codec_name, notice_bits, codec_name));
+    }
+
+    // Build the PCM v2 framer: native mix blocks -> selected-bit-depth PCM frames or 10 ms Opus
+    // frames, with the carry across capture-block boundaries and optional soxr resampling when
+    // the device is not 48 kHz. The callback runs on this capture thread.
+    pcm_v2::framer framer;
+    if (!framer.configure(pCaptureFormat.get(), 48000, 2,
+                          wire.bits, wire.is_float,
+                          config.codec == codec_t::codec_opus,
+                          eff_frame_ms_x10,
+                          config.opus_bitrate,
+                          [network_manager](const uint8_t* frame, size_t frame_len,
+                                            const uint8_t* pcm, size_t pcm_len, uint8_t flags) {
+                              network_manager->broadcast_v2_frame(frame, frame_len, pcm, pcm_len, flags);
+                          },
+                          config.proto_version >= 2)) {
+        spdlog::error("pcm_v2 framer configure failed (frame_ms_x10={}, native rate={})",
+                      eff_frame_ms_x10, pCaptureFormat->nSamplesPerSec);
+        set_capture_error("the audio format converter could not be initialised");
+        return;
+    }
+    spdlog::info("pcm_v2 framer: {} Hz / {} ch / {} bit -> 48000 Hz / {}-bit{} / stereo, frame {} ms ({} samples), codec {}",
+                 pCaptureFormat->nSamplesPerSec, pCaptureFormat->nChannels, pCaptureFormat->wBitsPerSample,
+                 framer.output_bits(), framer.output_float() ? " float" : "",
+                 framer.frame_ms_x10() / 10.0, framer.frame_samples(),
+                 config.codec == codec_t::codec_opus ? "opus" : "pcm");
 
     constexpr int REFTIMES_PER_MILLISEC = 10000;
 
@@ -378,7 +351,8 @@ void audio_manager::do_loopback_recording(std::shared_ptr<network_manager> netwo
     // default. On Windows 10+ this request only affects our own process. Without it every poll
     // overslept by up to 15.6 ms, so 10 ms audio arrived in clumps — the measured p99 packet gap
     // was 16.3 ms. With 1 ms resolution the wait ends on the engine period instead.
-    timeBeginPeriod(1);
+    // RAII: paired with timeEndPeriod(1) on every exit path, including capture errors.
+    TimePeriodGuard period_guard;
 
 #ifdef DEBUG
     UINT32 frame_count = 0;
@@ -402,6 +376,11 @@ void audio_manager::do_loopback_recording(std::shared_ptr<network_manager> netwo
         if (ec) {
             break;
         }
+
+        // Closed-loop clock-drift correction from the phone's jitter-buffer report (0 when no
+        // feedback is available, e.g. legacy v1 or no phone connected).
+        framer.set_adaptive_drift(network_manager->get_drift_control_enabled());
+        framer.set_drift_ppm(network_manager->get_recommended_drift_ppm());
 
         bool capture_failed = false;
         for (;;) {
@@ -441,11 +420,15 @@ void audio_manager::do_loopback_recording(std::shared_ptr<network_manager> netwo
             int bytes_per_frame = pCaptureFormat->nBlockAlign;
             size_t count = numFramesAvailable * bytes_per_frame;
 
-            // AUDCLNT_BUFFERFLAGS_SILENT means the buffer contents are undefined. Forwarding them
-            // sends whatever was left in the engine's memory (a click, or a DC step in 8-bit);
-            // dropping the block lets the phone's 40 ms starvation path write true silence instead.
-            if (numFramesAvailable > 0 && !(dwFlags & AUDCLNT_BUFFERFLAGS_SILENT)) {
-                network_manager->broadcast_audio_data((const char*)pData, count, pCaptureFormat->nBlockAlign);
+            // AUDCLNT_BUFFERFLAGS_SILENT means the buffer contents are undefined. Do not read pData:
+            // push a silent block so the framer keeps seq/timestamp continuous and emits zero PCM
+            // with the silence flag instead of a click.
+            if (numFramesAvailable > 0) {
+                if (dwFlags & AUDCLNT_BUFFERFLAGS_SILENT) {
+                    framer.push(nullptr, count, true);
+                } else {
+                    framer.push(pData, count, false);
+                }
             }
 
 #ifdef DEBUG
@@ -474,8 +457,6 @@ void audio_manager::do_loopback_recording(std::shared_ptr<network_manager> netwo
             next_poll = now + duration;
         }
     } while (!_stopped);
-
-    timeEndPeriod(1);
 
     // Capture ended (error or stop). Revoke format availability so the phone can't request a
     // format that no longer produces data; it then gets the explicit "PC is not capturing yet" notice.
@@ -581,34 +562,15 @@ std::string audio_manager::get_input_default_endpoint()
 }
 
 
-static void set_format(std::shared_ptr<AudioFormat>& _format, PWAVEFORMATEX pFormat)
+static void set_format(std::shared_ptr<AudioFormat>& _format, PWAVEFORMATEX pFormat,
+                       const audio_manager::wire_pcm_format_t& wire)
 {
-    auto encoding = AudioFormat_Encoding_ENCODING_INVALID;
-    if (pFormat->wFormatTag == WAVE_FORMAT_PCM || pFormat->wFormatTag == WAVE_FORMAT_EXTENSIBLE && PWAVEFORMATEXTENSIBLE(pFormat)->SubFormat == KSDATAFORMAT_SUBTYPE_PCM) {
-        switch (pFormat->wBitsPerSample) {
-        case 8:
-            encoding = AudioFormat_Encoding_ENCODING_PCM_8BIT;
-            break;
-        case 16:
-            encoding = AudioFormat_Encoding_ENCODING_PCM_16BIT;
-            break;
-        case 24:
-            encoding = AudioFormat_Encoding_ENCODING_PCM_24BIT;
-            break;
-        case 32:
-            encoding = AudioFormat_Encoding_ENCODING_PCM_32BIT;
-            break;
-        }
-        _format->set_encoding(encoding);
-    }
-    if (pFormat->wFormatTag == WAVE_FORMAT_IEEE_FLOAT || pFormat->wFormatTag == WAVE_FORMAT_EXTENSIBLE && PWAVEFORMATEXTENSIBLE(pFormat)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) {
-        encoding = AudioFormat_Encoding_ENCODING_PCM_FLOAT;
-    }
-    _format->set_encoding(encoding);
-    _format->set_channels(pFormat->nChannels);
-    _format->set_sample_rate((int32_t)pFormat->nSamplesPerSec);
-
-    spdlog::info("result capture format:\n{}", *pFormat);
+    spdlog::info("native capture format:\n{}", *pFormat);
+    // Both v1 and v2 advertise the converted 48 kHz / stereo stream; the bit depth is the
+    // user's selected wire PCM format (16-bit default). The framer performs the conversion.
+    _format->set_encoding(wire.proto_encoding);
+    _format->set_channels(2);
+    _format->set_sample_rate(48000);
     spdlog::info("AudioFormat:\n{}", _format->DebugString());
 }
 
