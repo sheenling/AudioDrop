@@ -1,9 +1,11 @@
-// Native macOS shell for the AudioDrop desktop UI (Cocoa window + Metal renderer).
-// main.cpp stays plain C++: everything AppKit/Objective-C lives in macos_shell.mm.
+// Native macOS shell for the AudioDrop desktop UI (Cocoa window + Metal renderer, with an OpenGL
+// 3.2 Core fallback when Metal is unavailable). main.cpp stays plain C++: everything AppKit /
+// Objective-C lives in macos_shell.mm.
 //
-// Layout units are AppKit points (window 1160x720 pt); ImGui's DisplayFramebufferScale comes from
-// the window's backingScaleFactor, so Retina screens render/text rasterize at native density while
-// g_scale stays 1.0.
+// Layout units are AppKit points: the caller opens a 1030x650 pt window at g_scale 0.9 (the Mac
+// type scale). ImGui's DisplayFramebufferScale comes from the window's backingScaleFactor, so
+// Retina screens render and rasterize text at native density. The window is clamped to the screen's
+// visible area, kept at least 880x560 pt, and its frame is remembered between launches.
 
 #pragma once
 
@@ -14,13 +16,17 @@
 namespace platform_mac {
 
 /**
- * Creates NSApplication, the main menu, the window, the Metal device and the CAMetalLayer-backed
- * view. Returns false when Metal is unavailable (err filled) or when another instance of the app
- * is already running (err left empty: the other instance was brought to the front).
+ * Creates NSApplication, the main menu, the window (clamped to the screen's visible area, frame
+ * restored from the last run when available) and the view, then initialises ImGui's OSX platform
+ * backend (and caller's renderer backend). Uses Metal (CAMetalLayer) when MTLCreateSystemDefaultDevice()
+ * is available, otherwise falls back to NSOpenGLView + imgui_impl_opengl3. Returns false when neither
+ * renderer is available (err filled) or when another instance of the app is already running (err left
+ * empty: the other instance was brought to the front).
  */
 bool init(int width, int height, const char* title, std::string& err);
 
-/** Initialises the ImGui OSX + Metal backends. Call after ImGui::CreateContext() and font setup. */
+/** Initialises the ImGui OSX + Metal (or OSX + OpenGL3) backends. Call after ImGui::CreateContext()
+ *  and font setup. */
 bool init_imgui();
 
 /** Drains the NSApplication event queue and reports whether the app should quit / window is idle. */

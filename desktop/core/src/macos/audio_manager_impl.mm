@@ -607,7 +607,10 @@ public:
             ADSystemAudioCapture* cap = (__bridge_transfer ADSystemAudioCapture*)_cap;
             _cap = nullptr;
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            // Reference `cap` inside the block so the stream's delegate/context stays alive until
+            // ScreenCaptureKit reports the stream actually stopped, even if the wait below times out.
             [cap stopWithCompletion:^{
+              (void)cap;
               dispatch_semaphore_signal(sem);
             }];
             if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC))) != 0) {
@@ -748,8 +751,12 @@ public:
         }
 
         UInt32 max_frames = 4096;
-        AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &max_frames,
-                             sizeof(max_frames));
+        st = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &max_frames,
+                                  sizeof(max_frames));
+        if (st != noErr) {
+            // Not fatal: the render callback grows its buffer if a slice ever exceeds 4096 frames.
+            spdlog::warn("could not raise microphone MaximumFramesPerSlice ({}); continuing", (int)st);
+        }
 
         AURenderCallbackStruct cb {};
         cb.inputProc = &mic_capture_session::input_callback;

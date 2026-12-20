@@ -1373,7 +1373,7 @@ static void page_status()
     card_begin("##howto");
     card_title(T("手机端怎么用", "How the phone uses it"));
     ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
-    ImGui::TextWrapped(T("外放：像普通音乐播放器一样，声音从手机扬声器或耳机出来。\n"
+    ImGui::TextWrapped("%s", T("外放：像普通音乐播放器一样，声音从手机扬声器或耳机出来。\n"
                          "注入：把电脑声音变成手机的麦克风，微信/QQ/游戏里对方听到的就是电脑声音。\n"
                          "两种模式共用同一份数据，不会多解码一次。",
                          "Playback: the phone acts as a player, sound comes out of its speaker or headset.\n"
@@ -1437,7 +1437,7 @@ static void page_send()
                                      "Sends what the PC is playing, even if you cannot hear it."));
     if (endpoint_stale()) {
         ImGui::PushStyleColor(ImGuiCol_Text, kDangerText);
-        ImGui::TextWrapped(T("已保存的设备当前不可用：启动会失败，请重新选择或点「刷新」。",
+        ImGui::TextWrapped("%s", T("已保存的设备当前不可用：启动会失败，请重新选择或点「刷新」。",
                              "The saved device is unavailable: starting will fail. Pick another device or press Refresh."));
         ImGui::PopStyleColor();
     }
@@ -1559,7 +1559,7 @@ static void page_send()
         const int samples_act = 48000 * frame_act / 10000;
         const int bytes_act = samples_act * 2 * (wire_act.is_float ? 4 : wire_act.bits / 8);
         if (g_active.codec == 1) {
-            ImGui::TextWrapped(T("运行中：Opus（固定 10 ms 帧 / 约 160 kbps 立体声；新版手机已内置解码/编码，"
+            ImGui::TextWrapped("%s", T("运行中：Opus（固定 10 ms 帧 / 约 160 kbps 立体声；新版手机已内置解码/编码，"
                                  "旧版手机不支持时自动回退 PCM v2。位深对 Opus 不适用，始终 16-bit PCM 输入）。",
                                  "Running: Opus (fixed 10 ms frames / ~160 kbps stereo; current phones bundle "
                                  "the decoder/encoder, older phones fall back to PCM v2. Bit depth does not "
@@ -1574,7 +1574,7 @@ static void page_send()
             g_active.codec != g_set.codec) {
             ImGui::PopStyleColor();
             ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
-            ImGui::TextWrapped(T("上面的位深/帧长/编码选择与正在运行的格式不同：需「停止」→「启动」后生效，当前仍按上面显示的运行格式发送。",
+            ImGui::TextWrapped("%s", T("上面的位深/帧长/编码选择与正在运行的格式不同：需「停止」→「启动」后生效，当前仍按上面显示的运行格式发送。",
                                  "The selected bit depth / frame length / codec differs from the running "
                                  "format: it applies only after Stop then Start; the current stream keeps "
                                  "running as shown above."));
@@ -1589,7 +1589,7 @@ static void page_send()
                              "After start, PCM v1: raw PCM datagrams (no header/jitter buffer/PLC); %s / %.1f ms chunks / %d B."),
                            bits_text(wire_sel).c_str(), eff_frame_x10 / 10.0, eff_bytes);
     } else if (opus_active) {
-        ImGui::TextWrapped(T("启动后 Opus：固定 10 ms 帧 / 约 160 kbps（立体声），新版手机已内置 Opus 解码/编码；"
+        ImGui::TextWrapped("%s", T("启动后 Opus：固定 10 ms 帧 / 约 160 kbps（立体声），新版手机已内置 Opus 解码/编码；"
                              "旧版手机不支持时 PC 自动回退 PCM v2。位深对 Opus 不适用（始终 16-bit PCM 输入）。",
                              "After start, Opus: fixed 10 ms frames / ~160 kbps stereo; current phones bundle "
                              "Opus decode/encode and older phones make the PC fall back to PCM v2. Bit depth "
@@ -2566,12 +2566,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 // macos_shell.mm (Cocoa window + CAMetalLayer + ImGui OSX/Metal backends).
 static int run_app_mac(int argc, char** argv)
 {
-    // Dev convenience: `AudioDrop --page 2` opens straight on that page.
-    for (int i = 1; i + 1 < argc; i++) {
-        if (std::strcmp(argv[i], "--page") == 0) {
-            g_set.page = std::clamp(std::atoi(argv[i + 1]), 0, 4);
-        }
-    }
+    // macOS lays the window out in AppKit points (1 pt = 1 logical pixel). The shared UI was tuned
+    // on Windows at 100% DPI (15.5 px body text); macOS apps use 13 pt body text, so the Mac shell
+    // renders at 0.9x and opens at 1030x650 pt — compact enough to sit beside the menu bar and Dock
+    // on a 1280x800 MacBook screen, while the reading column stays close to its designed width.
+    constexpr int kMacWindowW = 1030;
+    constexpr int kMacWindowH = 650;
+    constexpr float kMacUiScale = 0.9f;
 
     try {
         auto logger = spdlog::basic_logger_mt("file", log_path(), true);
@@ -2584,11 +2585,18 @@ static int run_app_mac(int argc, char** argv)
 
     load_config();
     log_level_apply();
+    // Dev convenience: `AudioDrop --page 2` opens straight on that page (after load_config so the
+    // flag wins over the saved page, matching the Windows entry point).
+    for (int i = 1; i + 1 < argc; i++) {
+        if (std::strcmp(argv[i], "--page") == 0) {
+            g_set.page = std::clamp(std::atoi(argv[i + 1]), 0, 4);
+        }
+    }
     // Keep the macOS "keep running after closing the window" default aligned with the setting.
     platform_mac::set_close_to_background(g_set.close_to_tray);
 
     std::string shell_error;
-    if (!platform_mac::init((int)g_width, (int)g_height, "AudioDrop", shell_error)) {
+    if (!platform_mac::init(kMacWindowW, kMacWindowH, "AudioDrop", shell_error)) {
         if (shell_error.empty()) {
             return 0; // another instance is already running and was brought to the front
         }
@@ -2597,10 +2605,9 @@ static int run_app_mac(int argc, char** argv)
         return 1;
     }
 
-    // The UI is laid out in AppKit points (window 1160x720 pt); Retina density comes from
-    // ImGui's DisplayFramebufferScale, so the layout scale stays 1.0 (unlike Windows DPI scaling,
-    // where the window is in physical pixels and every size is multiplied by the monitor DPI).
-    g_scale = 1.0f;
+    // Layout is in AppKit points; Retina density comes from ImGui's DisplayFramebufferScale, so
+    // g_scale only sets the Mac type scale (0.9x -> ~14 pt body text), independent of display DPI.
+    g_scale = kMacUiScale;
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();

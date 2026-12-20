@@ -198,21 +198,45 @@ bool init(int width, int height, const char* title, std::string& err)
             }
         }
 
-        NSRect frame = NSMakeRect(0, 0, width, height);
+        // Minimum content size: below ~880x560 pt the source chips and card rows get cramped.
+        static const CGFloat kMinContentW = 880.0;
+        static const CGFloat kMinContentH = 560.0;
         NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                   NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
-        g_window = [[NSWindow alloc] initWithContentRect:frame
+        NSRect content_rect = NSMakeRect(0, 0, width, height);
+        // Keep the default window inside the screen's visible frame (the caller asks for
+        // 1030x650 pt, which fits a 1280x800 display; smaller screens get a slightly smaller
+        // window instead of one that hangs under the Dock or off the right edge).
+        if (NSScreen* screen = [NSScreen mainScreen]) {
+            const NSRect visible = screen.visibleFrame;
+            const NSRect frame_rect = [NSWindow frameRectForContentRect:content_rect styleMask:style];
+            const CGFloat chrome_w = frame_rect.size.width - content_rect.size.width;
+            const CGFloat chrome_h = frame_rect.size.height - content_rect.size.height;
+            const CGFloat max_w = std::max(kMinContentW + chrome_w, visible.size.width - 48.0);
+            const CGFloat max_h = std::max(kMinContentH + chrome_h, visible.size.height - 48.0);
+            content_rect.size.width = std::min(frame_rect.size.width, max_w) - chrome_w;
+            content_rect.size.height = std::min(frame_rect.size.height, max_h) - chrome_h;
+        }
+        g_window = [[NSWindow alloc] initWithContentRect:content_rect
                                                 styleMask:style
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
         g_window.title = [NSString stringWithUTF8String:(title ? title : "AudioDrop")];
         g_window.releasedWhenClosed = NO;
-        g_window.contentMinSize = NSMakeSize(900, 620);
+        // Single-window utility: skip AppKit's generic state restoration and remember just the
+        // frame (macOS convention: reopen at the size and position last used).
+        g_window.restorable = NO;
+        g_window.contentMinSize = NSMakeSize(kMinContentW, kMinContentH);
         g_window.delegate = g_delegate;
-        [g_window center];
+        static NSString* const kFrameAutosaveName = @"AudioDropMainWindow";
+        if (![g_window setFrameUsingName:kFrameAutosaveName]) {
+            [g_window center];
+        }
+        [g_window setFrameAutosaveName:kFrameAutosaveName];
 
+        const NSRect view_frame = NSMakeRect(0, 0, content_rect.size.width, content_rect.size.height);
         if (g_use_metal) {
-            g_view = [[ADMainView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+            g_view = [[ADMainView alloc] initWithFrame:view_frame];
             g_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
             g_view.wantsLayer = YES;
             g_layer = [CAMetalLayer layer];
@@ -231,7 +255,7 @@ bool init(int width, int height, const char* title, std::string& err)
                 err = "neither Metal nor OpenGL 3.2 is available on this Mac";
                 return false;
             }
-            ADGLView* gl_view = [[ADGLView alloc] initWithFrame:NSMakeRect(0, 0, width, height)
+            ADGLView* gl_view = [[ADGLView alloc] initWithFrame:view_frame
                                                     pixelFormat:pf];
             gl_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
             gl_view.wantsBestResolutionOpenGLSurface = YES;
@@ -241,6 +265,10 @@ bool init(int width, int height, const char* title, std::string& err)
                 return false;
             }
             [g_gl_context makeCurrentContext];
+            // Sync buffer swaps to the display refresh (same as ImGui's apple_opengl3 example);
+            // on a software renderer this also keeps the manual draw loop from spinning flat out.
+            GLint swap_interval = 1;
+            [g_gl_context setValues:&swap_interval forParameter:NSOpenGLContextParameterSwapInterval];
             g_view = gl_view;
         }
         g_window.contentView = g_view;

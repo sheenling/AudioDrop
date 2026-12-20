@@ -47,7 +47,8 @@
 `Info.plist.in` 已包含 `NSMicrophoneUsageDescription`、`NSScreenCaptureUsageDescription`、`NSAudioCaptureUsageDescription`。
 
 > ad-hoc 签名（`codesign --sign -`）的包重新编译后签名变化，macOS 可能把新构建当成新应用重新询问一次权限。
-> 若压缩包是从网络/聊天工具下载的，先 `xattr -dr com.apple.quarantine AudioDrop.app`（或右键→打开）再启动。
+> 若压缩包是从网络/聊天工具下载的，macOS 15+ 需在「系统设置 → 隐私与安全性」点「仍要打开」（Open Anyway），或执行
+> `xattr -dr com.apple.quarantine /Applications/AudioDrop.app` 再启动（右键→打开在 macOS 15 起不再绕过 Gatekeeper）。
 
 ### 2.2 关键设计点
 
@@ -62,12 +63,17 @@
 - **上行播放环形缓冲**：200 ms 容量，`write()` 拷贝入环，溢出丢最旧帧（有界延迟）；回调线程只在 `open()` 预分配的
   缓冲里做拷贝/转换/soxr，不做堆分配。设备只有 1 个输出通道时混成单声道写；>2 通道时写 0/1 通道、其余写 0。
 - **生命周期**：`audio_manager::stop()` 置 `_stopped` 后 join 采集线程；采集线程每 50 ms 轮询 `_stopped` 与失败标志。
-  SCK 会话在 `stop()` 里等待 `stopCaptureWithCompletionHandler`（2 s 超时），回调块持有 `framer` 的 `shared_ptr`，
-  迟到的音频块不会访问已销毁的对象；AUHAL 输入/输出都是 `AudioOutputUnitStop → Uninitialize → Dispose`。
+  SCK 会话在 `stop()` 里等待 `stopCaptureWithCompletionHandler`（2 s 超时）；停止回调块会强引用会话对象，
+  即使超时返回，delegate/上下文也会活到系统真正回调完成，迟到的音频块不会访问已销毁的对象；AUHAL
+  输入/输出都是 `AudioOutputUnitStop → Uninitialize → Dispose`。
 - **macOS 12 上的降级**：`ScreenCaptureKit` 音频采集是 macOS 13.0+ 的 API（代码里 `@available(macOS 13.0, *)` 守卫）。
   系统声音模式在 12.x 上会直接报“系统声音采集需要 macOS 13 或更高版本；请改用麦克风”，麦克风模式、上行播放、界面在 12.0 正常工作。
-- **界面缩放**：macOS 下 `g_scale = 1.0`，坐标系是 AppKit point（窗口 1160×720 pt = Windows 的 1160×720 px 逻辑尺寸），
-  Retina 清晰度由 ImGui 的 `DisplayFramebufferScale`（= `backingScaleFactor`）自动处理（1.93 动态字体按像素密度栅格化）。
+- **界面缩放/窗口**：macOS 坐标是 AppKit point。共享 UI 原本按 Windows 100% DPI 的 15.5 px 正文设计，macOS 正文按
+  HIG 习惯用 13 pt，因此 Mac 端 `g_scale = 0.9`（正文 ≈14 pt，小字 ≈11.7 pt），默认窗口内容 **1030×650 pt**
+  （整窗 1030×678 pt）：在 13" MacBook 的 1280×800 逻辑屏上，菜单栏和 Dock 之外仍放得下；屏幕更小时按
+  `NSScreen.visibleFrame` 自动收缩。最小内容 880×560 pt，内容超高时页面纵向滚动。窗口大小/位置用
+  `setFrameUsingName` + `setFrameAutosaveName` 记忆（macOS 惯例），并关闭 AppKit 的通用状态恢复。
+  Retina 清晰度仍由 ImGui 的 `DisplayFramebufferScale`（= `backingScaleFactor`）自动处理。
 - **字体**：`macos_shell::resolve_ui_font()` 用 CoreText 按 PostScript 名（PingFangSC-Regular → HiraginoSansGB-W3 →
   STHeitiSC-Medium/Light）取真实字体文件，再退回常见系统字体路径；仍失败则用 ImGui 默认字体（中文会显示为方块，日志里会有记录外的表现）。
 
@@ -151,11 +157,21 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
 
 - **构建/依赖**：`./build-macos.sh` 全流程成功；`vcpkg_installed` 中静态库 `LC_BUILD_VERSION minos 12.0`；
   `AudioDrop` 仅链接系统框架；`pcm_v2_test: all passed`；DMG `hdiutil verify` 通过，内含 `AudioDrop.app` 与 `Applications` 链接。
-- **启动/界面**：应用启动成功并监听端口；本 VM 无 Metal，走 OpenGL 3.2 Core（Apple Software Renderer）回退，从后缓冲抓帧
-  确认状态页、中文、侧栏、按钮、本机 IP 地址正常渲染。真实 Mac 的 Metal 路径已编译，但本机无 Metal 设备，未实跑。
+- **启动/界面**：应用启动成功并监听端口；默认窗口内容 1030×650 pt（整窗 1030×678 pt），按 13 英寸 1280×800
+  逻辑屏设计，运行时按 `NSScreen.visibleFrame` 收缩；本机 1598×1032 屏幕上实测窗口 1030×678 pt、位于可见区内。
+  窗口大小与位置会被记住（恢复的超大/屏外/过小尺寸由 AppKit 约束回屏幕和最小 880×560 pt 内容）。本 VM 无 Metal，
+  走 OpenGL 3.2 Core（Apple Software Renderer）回退，从后缓冲抓帧确认 5 个页面在默认尺寸和最小尺寸 880×560 pt
+  下均正常渲染（中文、侧栏、按钮、卡片、本机 IP 地址、采集错误长文案与按钮不重叠；内容超高时纵向滚动）。
+  真实 Mac 的 Metal 路径已编译，但本机无 Metal 设备，未实跑。
+- **本轮复检修复**：`build-macos.sh` 在 bash 3.2 + `set -u` 且找不到 ninja 时空数组展开报 `unbound variable`
+  （改为安全展开 `${GEN_ARGS[@]+"${GEN_ARGS[@]}"}`）；`main.cpp` 5 处 `TextWrapped(T(...))` 非字面量格式串的
+  `-Wformat-security` 警告（改为 `TextWrapped("%s", T(...))`）；SCK 停止 2 s 超时后 delegate 可能提前释放
+  （停止块现在强引用会话）；AUHAL 麦克风 `MaximumFramesPerSlice` 失败现在记录警告（不致命，回调会按需扩容）；
+  macOS 的 `--page` 参数现在在 `load_config()` 之后解析，不会被 settings.ini 覆盖。重建后零编译警告。
 - **网络/协议**：监听 TCP/UDP 42730、downlink TCP 42731、uplink TCP/UDP 42732；`tools/smoke_client_v2.py` 对
   `127.0.0.1` 和局域网 IP `192.168.229.130` 均返回 `OK`（2–3 秒收到 267–386 帧、1440 字节/帧，`malformed=0`、
-  `seq_jumps=0`、`ts_bad=0`）。
+  `seq_jumps=0`、`ts_bad=0`；采集数据来自下条的绕过 TCC 临时测试构建）。最终发布包在 TCC 仍为拒绝状态下：
+  上述两个地址都能连上 TCP 42730 并收到预期的 `CMD_ERROR reason=3`（采集未就绪），进程不崩溃。
 - **采集**：通过临时测试构建（绕过 TCC 检查，仅用于本地验证、未进入发布包）确认 AUHAL 麦克风设备能打开（44.1/48 kHz、
   2 ch）并持续产出 PCM v2 帧，协议 smoke 正是在有真实采集帧的情况下通过的。最终包保留正常 TCC 检查：首次启动服务会弹
   “麦克风”权限弹窗，未授权时 60 秒后状态页显示红色中英文指引；系统声音采集被拒绝时同样显示红色错误、进程不崩溃。
@@ -199,9 +215,10 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
 
 新增：
 - `desktop/core/src/macos/audio_manager_impl.hpp` / `.mm` — 采集（SCK + AUHAL 输入）、设备枚举、默认设备；修复匿名
-  `namespace` 与 Objective-C `@interface/@implementation` 混用的编译错误（SCK 类定义后关闭 namespace、麦克风段前重新打开）
+  `namespace` 与 Objective-C `@interface/@implementation` 混用的编译错误（SCK 类定义后关闭 namespace、麦克风段前重新打开）；
+  SCK 停止回调强引用会话防超时后提前释放；麦克风 `MaximumFramesPerSlice` 失败记警告
 - `desktop/core/src/macos/render_manager_impl.hpp` / `.mm` — 上行播放（AUHAL 输出 + 环形缓冲 + soxr）
-- `desktop/app/src/macos_shell.h` / `.mm` — Cocoa 窗口、菜单、Metal 画布、无 Metal 时的 OpenGL 3.2 Core 回退视图、事件泵、字体/路径/打开链接等系统服务
+- `desktop/app/src/macos_shell.h` / `.mm` — Cocoa 窗口（默认 1030×650 pt 内容、最小 880×560、按屏幕可见区钳制、窗口位置/大小记忆）、菜单、Metal 画布、无 Metal 时的 OpenGL 3.2 Core 回退视图（垂直同步间隔 1）、事件泵、字体/路径/打开链接等系统服务
 - `desktop/app/Info.plist.in` — bundle 信息与权限用途说明
 - `desktop/build-macos.sh` — Mac 一键构建脚本（部署目标 12.0、ad-hoc 签名、输出 `dist/AudioDrop-macos-<arch>.dmg`；共享目录自动同步到本机工作目录）
 - `docs/16-macos-port.md` — 本文
@@ -211,7 +228,9 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
   `WAVEFORMATEX` 重载与 `<windows.h>`/`<mmreg.h>` 仍只在 `_WINDOWS` 下编译；framer 实现本身移出 `_WINDOWS`。
 - `desktop/core/src/audio_manager.hpp`、`render_manager.cpp` — `__APPLE__` 下包含 macos 实现头。
 - `desktop/core/src/network_manager.cpp` — `ifaddrs` 地址枚举与相关头文件扩到 `__APPLE__`。
-- `desktop/app/src/main.cpp` — Win32/DX11/托盘/路径/字体/文案按平台分支；新增 macOS `main()`（共享 `draw_ui()`）。
+- `desktop/app/src/main.cpp` — Win32/DX11/托盘/路径/字体/文案按平台分支；新增 macOS `main()`（共享 `draw_ui()`，
+  Mac 端 `g_scale = 0.9`、窗口 1030×650 pt，`--page` 在 `load_config()` 之后解析）；5 处 `TextWrapped(T(...))` 改为
+  `TextWrapped("%s", T(...))` 消除 `-Wformat-security` 警告。
 - `desktop/app/CMakeLists.txt` — `APPLE` 分支：OBJCXX、`.mm` 源、`-fobjc-arc`、框架链接（含 OpenGL）、`GL_SILENCE_DEPRECATION`、`MACOSX_BUNDLE` 属性；`pcm_v2_test` 全平台。
 - `desktop/tests/pcm_v2_test.cpp` — 改用 `native_format`，framer 测试不再只在 `_WINDOWS` 下编译。
 - `desktop/macos/vcpkg.json` — macOS 依赖清单（asio/spdlog/fmt/protobuf/opus/soxr + imgui `osx-binding`+`metal-binding`+`opengl3-binding`）；

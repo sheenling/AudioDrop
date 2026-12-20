@@ -159,7 +159,7 @@ if [[ -n "$NINJA_BIN" ]]; then
 fi
 
 echo ">> configuring ($BUILD_DIR)"
-"$CMAKE_BIN" -S "$APP_SRC_DIR" -B "$BUILD_DIR" "${GEN_ARGS[@]}" \
+"$CMAKE_BIN" -S "$APP_SRC_DIR" -B "$BUILD_DIR" ${GEN_ARGS[@]+"${GEN_ARGS[@]}"} \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
   -DVCPKG_TARGET_TRIPLET="$TRIPLET" \

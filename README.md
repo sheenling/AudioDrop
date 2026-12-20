@@ -44,7 +44,7 @@ working through the v1 handshake fallback.
 | | |
 |---|---|
 | Windows | 10 / 11, 64-bit. The installer is per-user (no admin). A machine without the VC++ 2015-2022 redistributable needs it installed. |
-| macOS | 12.0+ (Monterey or newer), including macOS 15 and 26+. The shipped `x64` DMG is for Intel Macs; on Apple Silicon run it through Rosetta 2 or build the native `arm64` package on an arm64 Mac. System-sound capture needs macOS 13+ (mic capture, uplink and UI work on 12+). UI is Cocoa + Metal with an OpenGL 3.2 Core fallback for Macs/VMs without Metal. |
+| macOS | 12.0+ (Monterey or newer), including macOS 15 and 26+. The shipped `x64` DMG is for Intel Macs; on Apple Silicon run it through Rosetta 2 or build the native `arm64` package on an arm64 Mac. System-sound capture needs macOS 13+ (mic capture, uplink and UI work on 12+). UI is Cocoa + Metal with an OpenGL 3.2 Core fallback for Macs/VMs without Metal. The Mac UI uses a 0.9× type scale (≈14 pt body text) and a 1030×650 pt default window (min 880×560 pt) so it fits a 1280×800 MacBook screen beside the menu bar and Dock. |
 | Android | 7.0+ (API 24). 麦克风 injection: Android 12+. 本机外放 capture: Android 10+. |
 | Network | Same LAN, Wi-Fi or USB tethering (or `adb reverse`). Nothing is exposed to the internet — but see the trusted-network note under [Notes](#notes). |
 
@@ -130,6 +130,8 @@ in 设置 — otherwise set the PC to `48000 Hz`.
   `~/Library/Application Support/AudioDrop/` (a signed `.app` bundle is not
   writable). Closing the window keeps the app running in the Dock so streaming
   continues; turn off 设置 → 关闭窗口后继续在后台运行 if closing should quit.
+  The window opens at 1030×650 pt (min 880×560 pt; resizable, pages scroll when
+  short) and remembers its last size and position between launches.
   Allow **麦克风** for the microphone source and **屏幕与系统音频录制** for the
   system-sound source (macOS 13+), plus incoming connections when the firewall
   asks. The DMG is ad-hoc signed and not notarized: a copy downloaded from the
