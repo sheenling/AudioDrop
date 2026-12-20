@@ -36,6 +36,69 @@ Tip: if the repo sits under a path with non-ASCII characters and links fail on
 mojibake paths, map the repo to a drive letter first
 (`subst X: <repo path>`) and build from there.
 
+Or run the helper script from the repo root, which locates Visual Studio, maps
+the tree to `Z:` and runs the same configure/build:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File desktop\build.ps1
+```
+
+## Desktop agent (macOS, Intel x64 or Apple Silicon arm64)
+
+Prerequisites: **macOS 12.0+** (system-audio capture needs 13.0+), **Xcode
+Command Line Tools** (`xcode-select --install`), git and curl. `cmake`, `ninja`
+and `pkg-config` are taken from PATH, Homebrew or `~/macbuild-tools/bin` when
+present; otherwise vcpkg fetches its own toolchain (the first run needs
+network).
+
+From the repo root:
+
+```bash
+chmod +x desktop/build-macos.sh
+./desktop/build-macos.sh
+```
+
+The script:
+
+1. Finds vcpkg (`$VCPKG_ROOT`, `.toolchain/vcpkg`, `~/vcpkg`) or clones and
+   bootstraps it into `~/vcpkg`.
+2. Installs the macOS-only manifest `desktop/macos/vcpkg.json` (asio, spdlog,
+   fmt, protobuf, opus, soxr, imgui with `osx-binding`, `metal-binding` and
+   `opengl3-binding`) for the host triplet (`x64-osx` on Intel, `arm64-osx` on
+   Apple Silicon) with `MACOSX_DEPLOYMENT_TARGET=12.0`, so both the static
+   libraries and the app target macOS 12.0. `desktop/vcpkg.json` stays
+   Windows-only. The first run compiles protobuf/abseil/opus/soxr/imgui and
+   takes several minutes.
+3. Configures `desktop/app` with CMake (Ninja when available), builds
+   `AudioDrop.app` + `pcm_v2_test` and runs the unit tests.
+4. Ad-hoc signs the bundle (`codesign --force --deep --sign -`) and packages
+   `dist/AudioDrop-macos-<x64|arm64>.dmg` containing `AudioDrop.app` and an
+   `Applications` symlink; `hdiutil verify` checks the image, and its SHA-256
+   is printed at the end.
+
+The bundle id is `io.github.sheenling.AudioDrop`; `Info.plist.in` sets
+`LSMinimumSystemVersion=12.0` and the microphone / screen & system audio usage
+strings. The UI uses Cocoa + Metal (`imgui_impl_osx` + `imgui_impl_metal`);
+when `MTLCreateSystemDefaultDevice()` returns nil (for example a VMware guest)
+it falls back to `NSOpenGLView` (OpenGL 3.2 Core, hardware or Apple Software
+Renderer) with `imgui_impl_opengl3`. One binary targets macOS 12.0 and above —
+macOS 15 is tested, macOS 26+ is forward-compatible (only system frameworks,
+runtime `@available` guards; see [16-macos-port.md](16-macos-port.md) §2.4).
+The DMG is ad-hoc signed and not notarized; a downloaded copy is quarantined
+and on macOS 15+ right-click → Open no longer bypasses Gatekeeper — use
+System Settings → Privacy & Security → Open Anyway, or
+`xattr -dr com.apple.quarantine /Applications/AudioDrop.app`.
+
+Settings and logs live in `~/Library/Application Support/AudioDrop/`. On a
+shared folder without symlink support (VMware `vmhgfs`) the script syncs the
+sources to `$AUDIODROP_WORK_DIR` (default `~/audiodrop-build`) and builds
+there, copying only the finished DMG back to `dist/`.
+
+Output: `dist/AudioDrop-macos-x64.dmg` on an Intel Mac or
+`dist/AudioDrop-macos-arm64.dmg` on an Apple Silicon Mac. Only the x64 DMG is
+built by the current release flow; build `arm64` on an arm64 Mac with the same
+script (the x64 package runs on Apple Silicon through Rosetta 2).
+
 ## Windows installer (NSIS)
 
 Prerequisites: [NSIS 3.x](https://nsis.sourceforge.io/).
@@ -121,6 +184,10 @@ cmake --build desktop\app\out\build\release --target pcm_v2_test
 desktop\app\out\build\release\pcm_v2_test.exe
 ```
 
+On macOS, `desktop/build-macos.sh` builds and runs `pcm_v2_test` automatically
+(`desktop/app/out/build/macos-<arch>/pcm_v2_test` for a local checkout, or
+`$AUDIODROP_WORK_DIR/build/pcm_v2_test` on a shared folder).
+
 `pcm_v2_test` is optional and not installed; it covers the PCM v2 header and
 framing, dither, adaptive drift, Opus round-trip and the uplink jitter buffer.
 The Android JVM tests cover the frame codec, jitter buffer, DSP helpers and
@@ -130,14 +197,18 @@ Ktor datagram addressing.
 
 | Path | What it is |
 |---|---|
-| `README.md`, `docs/` | quick start plus `usage.md`, `design.md` and this file |
+| `README.md`, `docs/` | quick start plus `usage.md`, `design.md`, `build.md` and `16-macos-port.md` (macOS port notes) |
 | `LICENSE`, `NOTICE` | Apache-2.0 licence and third-party credits |
-| `desktop/app/` | the ImGui UI and app entry (`src/main.cpp`, resources) |
-| `desktop/core/` | audio-share's capture/transport engine (WASAPI, sockets) plus the PCM v2 framer, Opus wrapper and uplink jitter buffer |
-| `desktop/tests/` | optional C++ unit tests (`pcm_v2_test` target, not installed) |
-| `desktop/vcpkg.json` | vcpkg manifest pinning the desktop libraries (asio, spdlog, fmt, protobuf, wil, opus, soxr, imgui) |
+| `desktop/app/` | the ImGui UI and app entry (`src/main.cpp`, resources) plus `macos_shell.mm` / `Info.plist.in` for the Cocoa/Metal/OpenGL shell |
+| `desktop/core/` | audio-share's capture/transport engine (WASAPI on Windows; ScreenCaptureKit + AUHAL under `src/macos/` on macOS) plus the PCM v2 framer, Opus wrapper and uplink jitter buffer |
+| `desktop/tests/` | optional C++ unit tests (`pcm_v2_test` target, not installed; built on Windows and macOS) |
+| `desktop/vcpkg.json` | Windows vcpkg manifest pinning the desktop libraries (asio, spdlog, fmt, protobuf, wil, opus, soxr, imgui) |
+| `desktop/macos/vcpkg.json` | macOS vcpkg manifest (same libraries without `wil`; imgui adds `osx-binding`, `metal-binding`, `opengl3-binding`) |
+| `desktop/build.ps1` | Windows helper: locates Visual Studio, maps the tree to `Z:` and runs CMake + Ninja |
+| `desktop/build-macos.sh` | macOS one-command build: vcpkg deps, CMake + Ninja build, `pcm_v2_test`, ad-hoc signing, `dist/AudioDrop-macos-<arch>.dmg` |
 | `desktop/LICENSE.audio-share` | upstream audio-share licence (Apache-2.0) |
 | `desktop/installer/` | NSIS installer script + bundle payload (`README.txt`, `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt`) |
+| `tools/` | protocol smoke clients and helper scripts (`smoke_client_v2.py`, `smoke_client.py`, `uplink_client_v2.py`, …) |
 | `android/app/src/main/java/` | Compose UI, playback/uplink services, injection (`inject/`), floating ball |
 | `android/app/src/main/cpp/` | Opus JNI wrapper source + optional CMake recipe |
 | `android/app/src/main/assets/` | `third_party_licenses.txt` (shown in Settings → About) |

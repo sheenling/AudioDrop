@@ -3,8 +3,8 @@
 [![GitHub release](https://img.shields.io/github/v/release/sheenling/AudioDrop?logo=github)](https://github.com/sheenling/AudioDrop/releases)
 [![Licence](https://img.shields.io/github/license/sheenling/AudioDrop)](LICENSE)
 
-AudioDrop streams audio both ways between a Windows PC and an Android phone over
-the local network.
+AudioDrop streams audio both ways between a Windows PC or Mac and an Android
+phone over the local network.
 
 - **PC → phone** — listen to the PC on the phone (wireless headphones), or feed
   the PC's audio to other Android apps as a **virtual microphone**.
@@ -12,9 +12,11 @@ the local network.
   the phone plays and send it back to the PC.
 
 No cloud, no account, no driver. The Windows agent captures with WASAPI and
-streams 48 kHz stereo audio to the phone; the Android app is Jetpack Compose.
-Virtual-mic injection on Android 12+ works through wireless ADB, Shizuku or
-root — plain playback needs none of them.
+the macOS agent with ScreenCaptureKit (system sound, macOS 13+) or AUHAL
+(microphone); both stream 48 kHz stereo audio to the phone and reuse the same
+UI and wire protocol. The Android app is Jetpack Compose. Virtual-mic injection
+on Android 12+ works through wireless ADB, Shizuku or root — plain playback
+needs none of them.
 
 Version 0.2.0 adds the **PCM v2** wire protocol (14-byte frame header, per-frame
 sequence/timestamp, jitter buffer, packet-loss concealment, closed-loop
@@ -42,6 +44,7 @@ working through the v1 handshake fallback.
 | | |
 |---|---|
 | Windows | 10 / 11, 64-bit. The installer is per-user (no admin). A machine without the VC++ 2015-2022 redistributable needs it installed. |
+| macOS | 12.0+ (Monterey or newer), including macOS 15 and 26+. The shipped `x64` DMG is for Intel Macs; on Apple Silicon run it through Rosetta 2 or build the native `arm64` package on an arm64 Mac. System-sound capture needs macOS 13+ (mic capture, uplink and UI work on 12+). UI is Cocoa + Metal with an OpenGL 3.2 Core fallback for Macs/VMs without Metal. |
 | Android | 7.0+ (API 24). 麦克风 injection: Android 12+. 本机外放 capture: Android 10+. |
 | Network | Same LAN, Wi-Fi or USB tethering (or `adb reverse`). Nothing is exposed to the internet — but see the trusted-network note under [Notes](#notes). |
 
@@ -50,15 +53,20 @@ working through the v1 handshake fallback.
 | File | For |
 |---|---|
 | `AudioDrop-x64.exe` | Windows 10/11 installer — choose the folder, shortcuts, optional launch |
+| `AudioDrop-macos-x64.dmg` | Intel Macs, macOS 12.0+ — drag `AudioDrop.app` to Applications; ad-hoc signed (not notarized) |
 | `AudioDrop-arm64.apk` | most phones (arm64-v8a) |
 | `AudioDrop-arm32.apk` | older 32-bit phones (armeabi-v7a) |
 
-All three are attached to [Releases](https://github.com/sheenling/AudioDrop/releases).
+All four are attached to [Releases](https://github.com/sheenling/AudioDrop/releases).
 
 ## Quick start
 
 1. **PC** — run `AudioDrop-x64.exe` and allow the Windows Firewall prompt on
-   private networks. The 状态 page shows the address to type on the phone.
+   private networks. **Mac** — open `AudioDrop-macos-x64.dmg`, drag `AudioDrop.app`
+   to Applications and launch it, allowing the microphone / Screen & System Audio
+   Recording and incoming-connection prompts when asked (see the macOS notes
+   below if Gatekeeper blocks a downloaded copy). The 状态 page shows the address
+   to type on the phone.
 2. **Phone** — install the APK, enter that address and port `42730`, tap 连接.
 3. **Pick a receive mode** on 首页 and turn the 接收 switch on:
    - 外放 — the phone plays the PC's audio.
@@ -118,6 +126,16 @@ in 设置 — otherwise set the PC to `48000 Hz`.
   so streaming continues in the background. The tray menu has 显示 AudioDrop
   (show) and 退出 (quit). Only one instance runs; launching the exe again
   restores the existing window, even from the tray.
+- **macOS** — `settings.ini` and `audiodrop.log` live in
+  `~/Library/Application Support/AudioDrop/` (a signed `.app` bundle is not
+  writable). Closing the window keeps the app running in the Dock so streaming
+  continues; turn off 设置 → 关闭窗口后继续在后台运行 if closing should quit.
+  Allow **麦克风** for the microphone source and **屏幕与系统音频录制** for the
+  system-sound source (macOS 13+), plus incoming connections when the firewall
+  asks. The DMG is ad-hoc signed and not notarized: a copy downloaded from the
+  internet is quarantined, and on macOS 15+ right-click → Open no longer bypasses
+  Gatekeeper — use System Settings → Privacy & Security → **Open Anyway**, or
+  run `xattr -dr com.apple.quarantine /Applications/AudioDrop.app`.
 - **Trusted local networks only.** The wire protocol is plaintext with no
   authentication or encryption: any device on the same network that can reach
   the port can connect, play the PC's audio and send audio to the PC. Never
@@ -166,9 +184,12 @@ packet does not silence a lane. Legacy v1 peers use bare PCM datagrams. See
 
 ## Build from source
 
-Desktop: Visual Studio 2022, vcpkg, CMake + Ninja. Android: SDK 35, JDK 17,
-plus the Android NDK only if you want to rebuild the Opus JNI library. The
-exact commands, the NSIS installer step and the repository layout are in
+Desktop: Windows — Visual Studio 2022, vcpkg, CMake + Ninja; macOS — Xcode
+Command Line Tools and `desktop/build-macos.sh` (bootstraps vcpkg, builds the
+bundle, runs `pcm_v2_test`, signs ad-hoc and writes
+`dist/AudioDrop-macos-<x64|arm64>.dmg`). Android: SDK 35, JDK 17, plus the
+Android NDK only if you want to rebuild the Opus JNI library. The exact
+commands, the Windows NSIS installer step and the repository layout are in
 [docs/build.md](docs/build.md). The repository ships source only (the prebuilt
 Opus `.so` is not committed) — dependencies come from vcpkg and Gradle.
 
@@ -177,6 +198,7 @@ Opus `.so` is not committed) — dependencies come from vcpkg and Gradle.
 - [docs/usage.md](docs/usage.md) — every page and control of both apps, injection pairing, troubleshooting
 - [docs/design.md](docs/design.md) — transport, protocol, injection and ports
 - [docs/build.md](docs/build.md) — build from source, repository layout
+- [docs/16-macos-port.md](docs/16-macos-port.md) — macOS port details: ScreenCaptureKit/AUHAL backends, OpenGL fallback, permissions, build steps and the macOS 15 / 26+ compatibility notes (Chinese)
 
 ## Licence
 

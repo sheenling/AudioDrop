@@ -3,8 +3,10 @@
 ## PC → phone (playback)
 
 The Windows agent captures with WASAPI — the system mix via loopback for
-电脑输出, or a real recording endpoint for 电脑输入. The capture is converted on
-the PC to 48 kHz / stereo PCM in the selected bit depth:
+电脑输出, or a real recording endpoint for 电脑输入 — and the macOS agent does
+the same with ScreenCaptureKit (system audio, macOS 13+) or AUHAL (microphone).
+Either way the capture is converted on the PC/Mac to 48 kHz / stereo PCM in
+the selected bit depth:
 
 - **16-bit** (default) — the phone writes it to AudioTrack/injection with zero
   conversion.
@@ -75,8 +77,16 @@ reserved) and receives a lane id; it registers on UDP 42732 (`base + 2`) with
 that id and sends v2 PCM frames (mono 10 ms 960 B or stereo 7.5 ms 1440 B) or
 Opus 10 ms frames. The PC keeps a per-lane jitter buffer (25 ms target, 80 ms
 max), PLC and volume/gain and plays the lane on the output device selected on
-the 接收 page. `CMD_UPLINK_STOP` must come from the connection that owns the
-lane. Each PCM 16-bit lane costs 768 kbit/s mono or 1.5 Mbit/s stereo.
+the 接收 page (WASAPI on Windows, AUHAL on macOS). `CMD_UPLINK_STOP` must come
+from the connection that owns the lane. Each PCM 16-bit lane costs 768 kbit/s
+mono or 1.5 Mbit/s stereo.
+
+The transport, framing, jitter buffers, Opus wrapper and drift controller are
+shared between platforms; only the capture/playback backends and the window
+shell differ (`desktop/core/src/win32/` vs `desktop/core/src/macos/`,
+`desktop/app/src/macos_shell.mm`). On macOS, ScreenCaptureKit excludes
+AudioDrop's own process audio, so uplink playback is never fed back into the
+system-sound capture.
 
 ## Multiple phones
 

@@ -30,9 +30,7 @@
 
 #include <spdlog/spdlog.h>
 
-#ifdef _WINDOWS
 #include <soxr.h>
-#endif
 
 namespace pcm_v2 {
 
@@ -136,8 +134,6 @@ int fit_frame_ms_x10(int out_bits, bool out_float, int out_channels,
     return ms > 0 ? ms : 1;
 }
 
-#ifdef _WINDOWS
-
 struct framer::soxr_state {
     soxr_t handle = nullptr;
     ~soxr_state()
@@ -151,33 +147,23 @@ struct framer::soxr_state {
 framer::framer() = default;
 framer::~framer() = default;
 
-bool framer::configure(const WAVEFORMATEX* native, int out_rate, int out_channels,
+bool framer::configure(const native_format& native, int out_rate, int out_channels,
                        int out_bits, bool out_float,
                        bool opus, int frame_ms_x10, int opus_bitrate, frame_cb cb,
                        bool adaptive_drift)
 {
-    if (!native || native->nChannels < 1 || native->nSamplesPerSec == 0) {
+    if (native.channels < 1 || native.sample_rate <= 0) {
         return false;
     }
-    _in_rate = (int)native->nSamplesPerSec;
-    _in_channels = (int)native->nChannels;
-    _in_bits = (int)native->wBitsPerSample;
-    _in_block_align = (int)native->nBlockAlign;
+    _in_rate = native.sample_rate;
+    _in_channels = native.channels;
+    _in_bits = native.bits;
+    _in_block_align = native.block_align;
     if (_in_block_align <= 0) {
         _in_block_align = _in_channels * std::max(1, _in_bits / 8);
     }
-    _in_is_float = native->wFormatTag == WAVE_FORMAT_IEEE_FLOAT;
+    _in_is_float = native.is_float;
     _in_is_16 = false;
-    if (native->wFormatTag == WAVE_FORMAT_EXTENSIBLE && native->cbSize >= 22) {
-        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(native);
-        // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = 00000003-..., KSDATAFORMAT_SUBTYPE_PCM = 00000001-...
-        // (GUID Data1 check avoids pulling ksmedia.h / INITGUID into this translation unit).
-        if (ext->SubFormat.Data1 == 3) {
-            _in_is_float = true;
-        } else if (ext->SubFormat.Data1 == 1) {
-            _in_is_float = false;
-        }
-    }
     if (!_in_is_float && _in_bits == 16) {
         _in_is_16 = true;
     }
@@ -231,6 +217,36 @@ bool framer::configure(const WAVEFORMATEX* native, int out_rate, int out_channel
     }
     return true;
 }
+
+#ifdef _WINDOWS
+bool framer::configure(const WAVEFORMATEX* wfx, int out_rate, int out_channels,
+                       int out_bits, bool out_float,
+                       bool opus, int frame_ms_x10, int opus_bitrate, frame_cb cb,
+                       bool adaptive_drift)
+{
+    if (!wfx) {
+        return false;
+    }
+    native_format native;
+    native.sample_rate = (int)wfx->nSamplesPerSec;
+    native.channels = (int)wfx->nChannels;
+    native.bits = (int)wfx->wBitsPerSample;
+    native.block_align = (int)wfx->nBlockAlign;
+    native.is_float = wfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT;
+    if (wfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wfx->cbSize >= 22) {
+        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wfx);
+        // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = 00000003-..., KSDATAFORMAT_SUBTYPE_PCM = 00000001-...
+        // (GUID Data1 check avoids pulling ksmedia.h / INITGUID into this translation unit).
+        if (ext->SubFormat.Data1 == 3) {
+            native.is_float = true;
+        } else if (ext->SubFormat.Data1 == 1) {
+            native.is_float = false;
+        }
+    }
+    return configure(native, out_rate, out_channels, out_bits, out_float, opus, frame_ms_x10,
+                     opus_bitrate, std::move(cb), adaptive_drift);
+}
+#endif // _WINDOWS
 
 void framer::reset()
 {
@@ -561,7 +577,5 @@ void framer::push(const uint8_t* data, size_t bytes, bool silent)
         _carry.erase(_carry.begin(), _carry.begin() + _frame_bytes);
     }
 }
-
-#endif // _WINDOWS
 
 } // namespace pcm_v2

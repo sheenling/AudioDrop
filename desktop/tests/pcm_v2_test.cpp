@@ -10,11 +10,16 @@
 #include <cstring>
 #include <vector>
 
-#ifdef _WINDOWS
-#include <windows.h>
-#include <mmreg.h>
-#include <soxr.h>
-#endif
+static pcm_v2::native_format native_pcm(int rate, int channels, int bits, bool is_float = false)
+{
+    pcm_v2::native_format f;
+    f.sample_rate = rate;
+    f.channels = channels;
+    f.bits = bits;
+    f.block_align = channels * (bits / 8);
+    f.is_float = is_float;
+    return f;
+}
 
 static int g_failures = 0;
 
@@ -87,16 +92,9 @@ static void test_tpdf()
     CHECK(snr > 85.0);
 }
 
-#ifdef _WINDOWS
 static void test_framer_carry()
 {
-    WAVEFORMATEX wfx{};
-    wfx.wFormatTag = WAVE_FORMAT_PCM;
-    wfx.nChannels = 2;
-    wfx.nSamplesPerSec = 48000;
-    wfx.wBitsPerSample = 16;
-    wfx.nBlockAlign = 4;
-    wfx.nAvgBytesPerSec = 48000 * 4;
+    const auto wfx = native_pcm(48000, 2, 16);
 
     int frames = 0;
     uint32_t last_seq = 0;
@@ -106,7 +104,7 @@ static void test_framer_carry()
     size_t payload_total = 0;
 
     pcm_v2::framer fr;
-    bool ok = fr.configure(&wfx, 48000, 2, 16, false, false, 75, 160000,
+    bool ok = fr.configure(wfx, 48000, 2, 16, false, false, 75, 160000,
                            [&](const uint8_t* frame, size_t frame_len, const uint8_t* pcm, size_t pcm_len, uint8_t flags) {
                                (void)pcm;
                                if (frame_len != 14 + 1440 || pcm_len != 1440) {
@@ -153,7 +151,7 @@ static void test_framer_carry()
     // Silent blocks continue seq/ts and carry the silence flag.
     int silent_frames = 0;
     pcm_v2::framer fr2;
-    CHECK(fr2.configure(&wfx, 48000, 2, 16, false, false, 75, 160000,
+    CHECK(fr2.configure(wfx, 48000, 2, 16, false, false, 75, 160000,
                         [&](const uint8_t* frame, size_t frame_len, const uint8_t* pcm, size_t pcm_len, uint8_t flags) {
                             (void)pcm;
                             (void)pcm_len;
@@ -170,17 +168,11 @@ static void test_framer_carry()
 
 static void test_framer_resample()
 {
-    WAVEFORMATEX wfx{};
-    wfx.wFormatTag = WAVE_FORMAT_PCM;
-    wfx.nChannels = 2;
-    wfx.nSamplesPerSec = 44100;
-    wfx.wBitsPerSample = 16;
-    wfx.nBlockAlign = 4;
-    wfx.nAvgBytesPerSec = 44100 * 4;
+    const auto wfx = native_pcm(44100, 2, 16);
 
     size_t payload_total = 0;
     pcm_v2::framer fr;
-    CHECK(fr.configure(&wfx, 48000, 2, 16, false, false, 75, 160000,
+    CHECK(fr.configure(wfx, 48000, 2, 16, false, false, 75, 160000,
                        [&](const uint8_t*, size_t, const uint8_t*, size_t pcm_len, uint8_t) { payload_total += pcm_len; }));
     std::vector<int16_t> block(441 * 2, 1000); // 10 ms at 44.1 kHz
     for (int b = 0; b < 100; b++) {
@@ -201,13 +193,7 @@ static void test_framer_bitdepths()
     CHECK(pcm_v2::fit_frame_ms_x10(32, false, 2, 75) == 35);
     CHECK(pcm_v2::fit_frame_ms_x10(32, true, 2, 75) == 35);
 
-    WAVEFORMATEX wfx{};
-    wfx.wFormatTag = WAVE_FORMAT_PCM;
-    wfx.nChannels = 2;
-    wfx.nSamplesPerSec = 48000;
-    wfx.wBitsPerSample = 16;
-    wfx.nBlockAlign = 4;
-    wfx.nAvgBytesPerSec = 48000 * 4;
+    const auto wfx = native_pcm(48000, 2, 16);
 
     std::vector<int16_t> block(480 * 2, 16384); // +0.5 full-scale
 
@@ -216,7 +202,7 @@ static void test_framer_bitdepths()
     size_t payload_len = 0;
     uint8_t first_payload[720]{};
     pcm_v2::framer fr8;
-    CHECK(fr8.configure(&wfx, 48000, 2, 8, false, false, 75, 160000,
+    CHECK(fr8.configure(wfx, 48000, 2, 8, false, false, 75, 160000,
                         [&](const uint8_t* frame, size_t frame_len, const uint8_t* pcm, size_t pcm_len, uint8_t flags) {
                             pcm_v2::header h;
                             if (!pcm_v2::parse_header(frame, frame_len, h) || h.payload_len != 720 ||
@@ -243,7 +229,7 @@ static void test_framer_bitdepths()
 
     // 8-bit silence payload must be 0x80, not 0x00.
     pcm_v2::framer fr8s;
-    CHECK(fr8s.configure(&wfx, 48000, 2, 8, false, false, 75, 160000,
+    CHECK(fr8s.configure(wfx, 48000, 2, 8, false, false, 75, 160000,
                          [&](const uint8_t*, size_t, const uint8_t* pcm, size_t pcm_len, uint8_t flags) {
                              if (!(flags & pcm_v2::kFlagSilence) || pcm_len != 720) {
                                  bad++;
@@ -266,7 +252,7 @@ static void test_framer_bitdepths()
     // 24-bit: 5 ms frames (240 samples * 2 ch * 3 B = 1440 B), 1 s of 48 kHz input -> 240 frames.
     frames = 0;
     pcm_v2::framer fr24;
-    CHECK(fr24.configure(&wfx, 48000, 2, 24, false, false, 75, 160000,
+    CHECK(fr24.configure(wfx, 48000, 2, 24, false, false, 75, 160000,
                          [&](const uint8_t* frame, size_t frame_len, const uint8_t* pcm, size_t pcm_len, uint8_t) {
                              pcm_v2::header h;
                              if (!pcm_v2::parse_header(frame, frame_len, h) || h.payload_len != 1440 ||
@@ -289,7 +275,7 @@ static void test_framer_bitdepths()
     // 32-bit float: 3.5 ms frames (168 samples * 2 ch * 4 B = 1344 B); check exact 0.5f bytes.
     frames = 0;
     pcm_v2::framer frf;
-    CHECK(frf.configure(&wfx, 48000, 2, 32, true, false, 75, 160000,
+    CHECK(frf.configure(wfx, 48000, 2, 32, true, false, 75, 160000,
                         [&](const uint8_t* frame, size_t frame_len, const uint8_t* pcm, size_t pcm_len, uint8_t) {
                             pcm_v2::header h;
                             if (!pcm_v2::parse_header(frame, frame_len, h) || h.payload_len != 1344 ||
@@ -311,7 +297,7 @@ static void test_framer_bitdepths()
     // 32-bit int: same 3.5 ms framing, 0x40000000 for +0.5.
     frames = 0;
     pcm_v2::framer fr32;
-    CHECK(fr32.configure(&wfx, 48000, 2, 32, false, false, 75, 160000,
+    CHECK(fr32.configure(wfx, 48000, 2, 32, false, false, 75, 160000,
                          [&](const uint8_t* frame, size_t frame_len, const uint8_t* pcm, size_t pcm_len, uint8_t) {
                              pcm_v2::header h;
                              if (!pcm_v2::parse_header(frame, frame_len, h) || h.payload_len != 1344 ||
@@ -331,13 +317,7 @@ static void test_framer_bitdepths()
 
 static void test_framer_adaptive_drift()
 {
-    WAVEFORMATEX wfx{};
-    wfx.wFormatTag = WAVE_FORMAT_PCM;
-    wfx.nChannels = 2;
-    wfx.nSamplesPerSec = 48000;
-    wfx.wBitsPerSample = 16;
-    wfx.nBlockAlign = 4;
-    wfx.nAvgBytesPerSec = 48000 * 4;
+    const auto wfx = native_pcm(48000, 2, 16);
 
     int frames = 0;
     size_t payload_total = 0;
@@ -345,7 +325,7 @@ static void test_framer_adaptive_drift()
     bool first = true;
     int bad = 0;
     pcm_v2::framer fr;
-    CHECK(fr.configure(&wfx, 48000, 2, 16, false, false, 75, 160000,
+    CHECK(fr.configure(wfx, 48000, 2, 16, false, false, 75, 160000,
                        [&](const uint8_t* frame, size_t frame_len, const uint8_t* pcm, size_t pcm_len, uint8_t) {
                            pcm_v2::header h;
                            if (!pcm_v2::parse_header(frame, frame_len, h) || h.payload_len != 1440 ||
@@ -412,17 +392,11 @@ static void test_opus_roundtrip()
     CHECK(dec.decode(nullptr, 0, out.data(), 480) == 480);
 
     // Framer in Opus mode: 3 x 10 ms blocks -> 3 frames flagged Opus, each decodable.
-    WAVEFORMATEX wfx{};
-    wfx.wFormatTag = WAVE_FORMAT_PCM;
-    wfx.nChannels = 2;
-    wfx.nSamplesPerSec = 48000;
-    wfx.wBitsPerSample = 16;
-    wfx.nBlockAlign = 4;
-    wfx.nAvgBytesPerSec = 48000 * 4;
+    const auto wfx = native_pcm(48000, 2, 16);
     int opus_frames = 0;
     int bad = 0;
     pcm_v2::framer fr;
-    CHECK(fr.configure(&wfx, 48000, 2, 16, false, true, 100, 160000,
+    CHECK(fr.configure(wfx, 48000, 2, 16, false, true, 100, 160000,
                        [&](const uint8_t* frame, size_t frame_len, const uint8_t* pc, size_t pcm_len, uint8_t flags) {
                            pcm_v2::header h;
                            if (!(flags & pcm_v2::kFlagOpus) || !pcm_v2::parse_header(frame, frame_len, h) ||
@@ -442,7 +416,6 @@ static void test_opus_roundtrip()
     CHECK(opus_frames == 3);
     CHECK(bad == 0);
 }
-#endif
 
 static void test_jitter()
 {
@@ -534,13 +507,11 @@ int main()
 {
     test_header();
     test_tpdf();
-#ifdef _WINDOWS
     test_framer_carry();
     test_framer_resample();
     test_framer_bitdepths();
     test_framer_adaptive_drift();
     test_opus_roundtrip();
-#endif
     test_jitter();
     if (g_failures == 0) {
         std::printf("pcm_v2_test: all passed\n");

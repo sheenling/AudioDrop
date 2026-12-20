@@ -18,6 +18,8 @@
 
 #ifdef _WINDOWS
 #include "win32/render_manager_impl.hpp"
+#elif defined(__APPLE__)
+#include "macos/render_manager_impl.hpp"
 #endif
 
 std::shared_ptr<render_manager> render_manager::create()

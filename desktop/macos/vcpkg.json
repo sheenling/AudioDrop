@@ -1,0 +1,17 @@
+{
+  "name": "audiodrop-desktop-macos",
+  "version-string": "0.2.0",
+  "builtin-baseline": "a06f181f28277b10436c3d239af078d6d0c1bc32",
+  "dependencies": [
+    "asio",
+    "spdlog",
+    "fmt",
+    "protobuf",
+    "opus",
+    "soxr",
+    {
+      "name": "imgui",
+      "features": [ "osx-binding", "metal-binding", "opengl3-binding" ]
+    }
+  ]
+}

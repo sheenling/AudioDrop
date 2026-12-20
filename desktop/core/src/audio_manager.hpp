@@ -19,6 +19,8 @@
 
 #ifdef _WINDOWS
 #include "win32/audio_manager_impl.hpp"
+#elif defined(__APPLE__)
+#include "macos/audio_manager_impl.hpp"
 #endif
 
 #include <atomic>

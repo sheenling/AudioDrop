@@ -26,8 +26,8 @@
 
 #ifdef _WINDOWS
 typedef struct tWAVEFORMATEX WAVEFORMATEX;
-class opus_encoder;
 #endif
+class opus_encoder;
 
 namespace pcm_v2 {
 
@@ -96,15 +96,28 @@ int16_t float_to_s16_dither(float f, uint32_t& rng);
 int fit_frame_ms_x10(int out_bits, bool out_float, int out_channels,
                      int requested_ms_x10, int out_rate = 48000);
 
-#ifdef _WINDOWS
 /**
- * Turns native WASAPI capture blocks (typically 10 ms) into fixed PCM v2 frames (7.5 ms default)
+ * Platform-neutral description of the native capture stream (interleaved little-endian PCM).
+ * The capture backends on macOS (ScreenCaptureKit / AUHAL) and the unit tests describe their
+ * input with this; the Windows WASAPI backend keeps its WAVEFORMATEX overload below.
+ */
+struct native_format {
+    int sample_rate = 48000;
+    int channels = 2;
+    int bits = 32;
+    int block_align = 8;   // 0 = derived from channels * bits / 8
+    bool is_float = true;
+};
+
+/**
+ * Turns native capture blocks (typically 10 ms) into fixed PCM v2 frames (7.5 ms default)
  * or 10 ms Opus frames. Handles native format conversion -> 48 kHz / 16-bit / stereo, channel
  * mapping, optional soxr resampling (rate mismatch or clock drift) and the sample carry across
  * capture-block boundaries.
  *
- * `push()` runs on the capture thread; the frame callback is invoked synchronously on that
- * thread. configure/reset are expected before the capture thread starts.
+ * `push()` runs on the capture thread (or the platform's audio callback queue); the frame
+ * callback is invoked synchronously on that thread. configure/reset are expected before the
+ * capture thread starts.
  */
 class framer {
 public:
@@ -114,10 +127,18 @@ public:
     framer();
     ~framer();
 
+    /** Platform-neutral setup (macOS backends, unit tests). */
+    bool configure(const native_format& native, int out_rate, int out_channels,
+                   int out_bits, bool out_float,
+                   bool opus, int frame_ms_x10, int opus_bitrate, frame_cb cb,
+                   bool adaptive_drift = false);
+#ifdef _WINDOWS
+    /** WASAPI setup: extracts the format fields from a WAVEFORMATEX and forwards to the above. */
     bool configure(const WAVEFORMATEX* native, int out_rate, int out_channels,
                    int out_bits, bool out_float,
                    bool opus, int frame_ms_x10, int opus_bitrate, frame_cb cb,
                    bool adaptive_drift = false);
+#endif
     void push(const uint8_t* data, size_t bytes, bool silent);
     void set_drift_ppm(int ppm);
     void set_adaptive_drift(bool enabled);
@@ -176,7 +197,6 @@ private:
     void push_streaming();
     void emit_frame(const uint8_t* payload, size_t payload_len, const uint8_t* pcm, size_t pcm_len, uint8_t flags);
 };
-#endif // _WINDOWS
 
 } // namespace pcm_v2
 

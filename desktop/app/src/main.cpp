@@ -1,13 +1,17 @@
-﻿// AudioDrop desktop agent — custom UI (Dear ImGui + Direct3D 11).
+﻿// AudioDrop desktop agent — custom UI (Dear ImGui; Direct3D 11 on Windows, Metal on macOS).
 // The capture/transport engine is audio-share's core (Apache-2.0). Modified here: the
 // phone→PC uplink lanes, play/pause, the writer queue, the peer counter and the
 // start/stop hardening in network_manager.cpp (see NOTICE).
 
-
+#ifdef _WIN32
 #include <windows.h>
 #include <d3d11.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#else
+#include <cstring>
+#include <thread>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -22,10 +26,14 @@
 #include <vector>
 
 #include "imgui.h"
+#ifdef _WIN32
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+#else
+#include "macos_shell.h"
+#endif
 
 #include "audio_manager.hpp"
 #include "client.pb.h"
@@ -36,6 +44,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 #include <spdlog/spdlog.h>
 #include <fmt/format.h>
 
+#ifdef _WIN32
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "dwmapi.lib")
@@ -47,8 +56,9 @@ static ID3D11Device* g_device = nullptr;
 static ID3D11DeviceContext* g_context = nullptr;
 static IDXGISwapChain* g_swap = nullptr;
 static ID3D11RenderTargetView* g_target = nullptr;
-static UINT g_width = 1160;
-static UINT g_height = 720;
+#endif
+static int g_width = 1160;
+static int g_height = 720;
 static bool g_quit = false;
 
 static ImFont* g_font_body = nullptr;
@@ -56,6 +66,7 @@ static ImFont* g_font_small = nullptr;
 static ImFont* g_font_h1 = nullptr;
 static float g_scale = 1.0f;
 
+#ifdef _WIN32
 // ---------------------------------------------------------------- tray
 // A stream can run for hours; closing the window used to end it. Minimising to the tray keeps the
 // capture and the listening socket alive, which is the whole point of a background audio agent.
@@ -132,6 +143,7 @@ static void tray_menu()
     TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, g_hwnd, nullptr);
     DestroyMenu(menu);
 }
+#endif // _WIN32
 
 // ---------------------------------------------------------------- app state
 struct Settings {
@@ -186,6 +198,7 @@ static const char* T(const char* zh, const char* en)
     return g_set.lang == 1 ? en : zh;
 }
 // AppendMenuW takes UTF-16 while T() hands back UTF-8.
+#ifdef _WIN32
 static std::wstring tw(const char* utf8)
 {
     if (!utf8 || !*utf8) {
@@ -199,11 +212,16 @@ static std::wstring tw(const char* utf8)
     MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out.data(), n);
     return out;
 }
+#endif
 
 // Shown in the sidebar and the About card; kept in one place so the two can never drift.
 static const char* const kAppVersion = "0.2.0";
 // The releases page is the one "where do I get updates" answer the app gives.
+#ifdef _WIN32
 static const wchar_t* const kReleasesUrl = L"https://github.com/sheenling/AudioDrop/releases";
+#else
+static const char* const kReleasesUrl = "https://github.com/sheenling/AudioDrop/releases";
+#endif
 static std::shared_ptr<audio_manager> g_audio;
 static std::shared_ptr<network_manager> g_net;
 
@@ -279,6 +297,7 @@ static const ImVec4 kBtn = rgb(0, 133, 115);           // teal11 — primary but
 static const ImVec4 kBtnHi = rgb(13, 61, 56);          // teal12 — hover (darker, not lighter)
 static const ImVec4 kBtnLo = rgb(0, 108, 94);          // between teal11 and teal12 — pressed
 
+#ifdef _WIN32
 static std::wstring env_dir_w(const wchar_t* var)
 {
     wchar_t buf[MAX_PATH] = {};
@@ -325,6 +344,23 @@ static void migrate_legacy_config()
         CopyFileW(legacy.c_str(), target.c_str(), TRUE);
     }
 }
+#else
+// macOS: a signed .app bundle is read-only, so the portable "next to the exe" layout becomes
+// ~/Library/Application Support/AudioDrop (created on demand by the shell).
+static std::string config_path()
+{
+    return platform_mac::config_dir() + "/settings.ini";
+}
+
+static std::string log_path()
+{
+    return platform_mac::config_dir() + "/audiodrop.log";
+}
+
+static void migrate_legacy_config()
+{
+}
+#endif
 
 static void load_config()
 {
@@ -662,11 +698,25 @@ static void load_fonts(float scale)
     ImFontConfig cfg;
     cfg.FontDataOwnedByAtlas = true;
 
+#ifdef _WIN32
     const char* candidates[] = {
         "C:\\Windows\\Fonts\\msyh.ttc",
         "C:\\Windows\\Fonts\\msyh.ttf",
         "C:\\Windows\\Fonts\\simhei.ttf",
     };
+#else
+    // macOS ships PingFang / Hiragino / STHeiti; the shell resolves the real file via CoreText.
+    // At least one .ttc candidate is always present on a stock install.
+    const std::string mac_font = platform_mac::resolve_ui_font();
+    const char* candidates[] = {
+        mac_font.c_str(),
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    };
+#endif
 
     g_font_body = nullptr;
     for (const char* path : candidates) {
@@ -1165,7 +1215,21 @@ static bool nav_item(const char* label, bool selected)
 
 static void open_sound_settings()
 {
+#ifdef _WIN32
     ShellExecuteW(nullptr, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL);
+#else
+    platform_mac::open_sound_settings();
+#endif
+}
+
+/** Label for the "open sound settings" button (Windows names its sound page in the hint). */
+static const char* sound_settings_label()
+{
+#ifdef _WIN32
+    return T("打开 Windows 声音设置", "Open sound settings");
+#else
+    return T("打开系统声音设置", "Open sound settings");
+#endif
 }
 
 // ---------------------------------------------------------------- pages
@@ -1564,15 +1628,25 @@ static void page_send()
     card_end();
 
     // Per-app capture is not implemented in this build. Saying "M2 adds a picker" implied it was one
-    // release away; the honest text is what the user can do today, which is a Windows-level route.
+    // release away; the honest text is what the user can do today, which is a platform-level route.
     // The hint reserves room for the button instead of being overlapped by it.
+#ifdef __APPLE__
+    if (hint_and_button(T("只采集单个应用：当前会采集系统正在播放的全部声音，暂不支持只选单个应用。",
+                          "Single-app capture: this build captures everything the Mac plays; picking a "
+                          "single app is not supported yet."),
+                        sound_settings_label(),
+                        ImVec2(std::max(sc(210), button_width(sound_settings_label())), sc(34)))) {
+        open_sound_settings();
+    }
+#else
     if (hint_and_button(T("只采集单个应用：目前需要先用虚拟声卡把该应用单独路由出去，再在这里选它。",
                           "Single-app capture: route that app to a virtual cable first, then pick the "
                           "cable here."),
-                        T("打开 Windows 声音设置", "Open sound settings"),
-                        ImVec2(std::max(sc(210), button_width(T("打开 Windows 声音设置", "Open sound settings"))), sc(34)))) {
+                        sound_settings_label(),
+                        ImVec2(std::max(sc(210), button_width(sound_settings_label())), sc(34)))) {
         open_sound_settings();
     }
+#endif
 
     if (is_running()) {
         ImGui::Dummy(ImVec2(0, 4));
@@ -1621,9 +1695,15 @@ static void page_link()
         g_set.port = std::clamp(g_set.port, 1, 65533);
     }
     ImGui::Dummy(ImVec2(0, 4));
+#ifdef __APPLE__
+    muted(T("手机端填电脑的局域网 IP + 这个端口。第一次运行 macOS 会询问是否允许 AudioDrop 接受传入连接，选“允许”。",
+            "On the phone, enter the Mac's LAN IP plus this port. The first run asks macOS whether "
+            "AudioDrop may accept incoming connections \u2014 allow it."));
+#else
     muted(T("手机端填电脑的局域网 IP + 这个端口。第一次运行会弹 Windows 防火墙，选“允许”。",
             "On the phone, enter the PC LAN IP plus this port. The first run asks for Windows "
             "Firewall access \u2014 allow it."));
+#endif
 
     ImGui::Dummy(ImVec2(0, 10 * g_scale));
     // The address gets the big display on the Status page; here one "type this" line suffices so the two cards don't look identical.
@@ -1686,6 +1766,13 @@ static void page_link()
  */
 static bool uplink_echo_risk(const std::string& device)
 {
+#ifdef __APPLE__
+    // System audio capture (ScreenCaptureKit, excludesCurrentProcessAudio) leaves this process's
+    // own output out of the capture, so the uplink lanes playing on any output device can never be
+    // re-captured: there is no loopback echo risk on macOS.
+    (void)device;
+    return false;
+#endif
     const int source_kind = g_active.valid ? g_active.source_kind : g_set.source_kind;
     if (!g_audio || source_kind != 0) {
         return false;   // capture is a recording endpoint, so it cannot overlap a render one
@@ -1968,6 +2055,19 @@ static void page_settings()
     muted(T("只影响本次启动后的行为，不会写入开机启动项。",
             "Only affects this launch; nothing is added to Windows start-up."));
     ImGui::Dummy(ImVec2(0, 6 * g_scale));
+    // The stream is meant to run for hours, so closing the window keeps the app running in the
+    // background instead of ending it. Some people want X to quit for real, hence the switch.
+#ifdef __APPLE__
+    if (checkbox(T("关闭窗口后继续在后台运行", "Keep running in the background after closing the window"),
+                 &g_set.close_to_tray)) {
+        platform_mac::set_close_to_background(g_set.close_to_tray);
+        save_config();
+    }
+    platform_mac::set_close_to_background(g_set.close_to_tray);
+    muted(T("开启时关闭窗口后程序仍在后台推流，点程序坞图标即可重新打开；关掉则关闭窗口即退出。",
+            "With this on, closing the window keeps the stream running in the background \u2014 click "
+            "the Dock icon to reopen. With it off, closing the window quits the app."));
+#else
     // The stream is meant to run for hours, so the X button parks the app in the tray instead of
     // ending it. Some people want X to quit for real, hence the switch.
     if (checkbox(T("关闭窗口时最小化到托盘", "Minimise to the tray instead of quitting"), &g_set.close_to_tray)) {
@@ -1978,6 +2078,7 @@ static void page_settings()
     muted(T("关闭后程序仍在后台推流，可从托盘图标重新打开或退出；关掉这个选项则关闭窗口即退出。",
             "With this on, closing keeps the stream running in the background \u2014 reopen or quit from "
             "the tray icon. With it off, the X button quits."));
+#endif
     ImGui::Dummy(ImVec2(0, 8 * g_scale));
     // Two equal columns sized from the card, not a fixed 220. At the 900 px window minimum a fixed
     // width put the language combo past the card's right border.
@@ -2001,18 +2102,26 @@ static void page_settings()
     }
     ImGui::Dummy(ImVec2(0, 12 * g_scale));
     if (ImGui::Button(T("打开日志文件夹", "Open log folder"), sz(190, 34))) {
+#ifdef _WIN32
         std::wstring p = log_path();
         auto slash = p.find_last_of(L'\\');
         std::wstring dir = slash == std::wstring::npos ? p : p.substr(0, slash);
         ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+        platform_mac::open_path(platform_mac::config_dir());
+#endif
     }
     // Own line: sharing the button's line broke the path mid-word ("...au\ndiodrop.log") at the
-    // 900 px window minimum. Shows the real path — it sits next to the exe now.
+    // 900 px window minimum. Shows the real path.
     {
+#ifdef _WIN32
         std::wstring lp = log_path();
         char buf[MAX_PATH * 2] = {};
         WideCharToMultiByte(CP_UTF8, 0, lp.c_str(), -1, buf, sizeof(buf), nullptr, nullptr);
         muted(buf);
+#else
+        muted(log_path().c_str());
+#endif
     }
     card_end();
 
@@ -2025,7 +2134,11 @@ static void page_settings()
             "Capture and transport core from audio-share (Apache-2.0); this UI is written for AudioDrop."));
     ImGui::Dummy(ImVec2(0, 8));
     if (ImGui::Button(T("GitHub 发布页", "GitHub Releases"), sz(190, 34))) {
+#ifdef _WIN32
         ShellExecuteW(nullptr, L"open", kReleasesUrl, nullptr, nullptr, SW_SHOWNORMAL);
+#else
+        platform_mac::open_url(kReleasesUrl);
+#endif
     }
     muted(T("新版本和更新说明都在这里发布。", "New versions and release notes are published there."));
     card_end();
@@ -2116,6 +2229,7 @@ static void draw_ui()
     ImGui::End();
 }
 
+#ifdef _WIN32
 // ---------------------------------------------------------------- window icon
 // app.rc embeds app.ico as resource 1; load it at the two sizes
 // Windows asks for instead of letting the title bar fall back to the stock white square.
@@ -2446,3 +2560,109 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     UnregisterClassW(wc.lpszClassName, instance);
     return 0;
 }
+#else // __APPLE__
+// ---------------------------------------------------------------- macOS entry point
+// The UI code above is shared verbatim; only the window, renderer and event pump come from
+// macos_shell.mm (Cocoa window + CAMetalLayer + ImGui OSX/Metal backends).
+static int run_app_mac(int argc, char** argv)
+{
+    // Dev convenience: `AudioDrop --page 2` opens straight on that page.
+    for (int i = 1; i + 1 < argc; i++) {
+        if (std::strcmp(argv[i], "--page") == 0) {
+            g_set.page = std::clamp(std::atoi(argv[i + 1]), 0, 4);
+        }
+    }
+
+    try {
+        auto logger = spdlog::basic_logger_mt("file", log_path(), true);
+        spdlog::set_default_logger(logger);
+        spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] %v");
+        spdlog::flush_on(spdlog::level::info);
+    } catch (...) {
+        // A read-only home should not stop the app from starting.
+    }
+
+    load_config();
+    log_level_apply();
+    // Keep the macOS "keep running after closing the window" default aligned with the setting.
+    platform_mac::set_close_to_background(g_set.close_to_tray);
+
+    std::string shell_error;
+    if (!platform_mac::init((int)g_width, (int)g_height, "AudioDrop", shell_error)) {
+        if (shell_error.empty()) {
+            return 0; // another instance is already running and was brought to the front
+        }
+        spdlog::error("window init failed: {}", shell_error);
+        std::fprintf(stderr, "AudioDrop: %s\n", shell_error.c_str());
+        return 1;
+    }
+
+    // The UI is laid out in AppKit points (window 1160x720 pt); Retina density comes from
+    // ImGui's DisplayFramebufferScale, so the layout scale stays 1.0 (unlike Windows DPI scaling,
+    // where the window is in physical pixels and every size is multiplied by the monitor DPI).
+    g_scale = 1.0f;
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+
+    load_fonts(g_scale);
+    apply_style(g_scale);
+    platform_mac::set_clear_color(kBg.x, kBg.y, kBg.z);
+    if (!platform_mac::init_imgui()) {
+        spdlog::error("failed to initialise the Metal/OSX backends");
+        platform_mac::shutdown();
+        ImGui::DestroyContext();
+        return 1;
+    }
+
+    load_endpoints();
+
+    if (g_set.auto_start) {
+        server_start();
+    }
+
+    bool done = false;
+    while (!done) {
+        bool hidden = false;
+        platform_mac::poll(&done, &hidden);
+        if (g_quit) {
+            done = true;
+        }
+        if (done) {
+            break;
+        }
+        // A hidden / minimised / fully occluded window has nothing to draw: sleep like the Windows
+        // loop does instead of spinning a core.
+        if (hidden) {
+            platform_mac::idle_wait(50);
+            continue;
+        }
+        if (!platform_mac::begin_frame()) {
+            // No drawable right now (e.g. display reconfiguration); back off briefly.
+            platform_mac::idle_wait(16);
+            continue;
+        }
+        ImGui::NewFrame();
+        draw_ui();
+        ImGui::Render();
+        platform_mac::end_frame();
+    }
+
+    if (is_running()) {
+        server_stop();
+    }
+    save_config();
+
+    platform_mac::shutdown();
+    ImGui::DestroyContext();
+    return 0;
+}
+
+int main(int argc, char** argv)
+{
+    return run_app_mac(argc, argv);
+}
+#endif // _WIN32

@@ -33,9 +33,12 @@
 #pragma comment(lib, "Iphlpapi.lib")
 #endif // _WINDOWS
 
-#ifdef linux
-#include <sys/types.h>
+#if defined(linux) || defined(__APPLE__)
+#include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/types.h>
 #endif
 
 #include <spdlog/spdlog.h>
@@ -133,7 +136,7 @@ std::vector<std::string> network_manager::get_address_list()
     address_list.insert(address_list.begin(), routed.begin(), routed.end());
 #endif
 
-#ifdef linux
+#if defined(linux) || defined(__APPLE__)
     struct ifaddrs* ifaddrs;
     if (getifaddrs(&ifaddrs) == -1) {
         return address_list;

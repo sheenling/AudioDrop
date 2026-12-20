@@ -98,6 +98,49 @@ adb reverse tcp:42732 tcp:42732
 With a v1 legacy connection the downlink is UDP only, which `adb reverse`
 cannot carry — use Wi-Fi or USB tethering for v1 playback.
 
+## macOS agent
+
+The macOS agent (`AudioDrop.app` from `AudioDrop-macos-x64.dmg` or built with
+`desktop/build-macos.sh`) reuses the same UI pages, Send format options,
+protocol and ports as the Windows agent below.
+
+- **State** — `settings.ini` and `audiodrop.log` live in
+  `~/Library/Application Support/AudioDrop/` (a signed `.app` bundle is not
+  writable); 打开日志文件夹 opens that folder.
+- **Send source** — 电脑输出 · 系统声音 captures the Mac's playback with
+  ScreenCaptureKit (macOS 13+, excluding AudioDrop's own output so uplink
+  playback is never captured back); 电脑输入 · 麦克风 captures the selected
+  input device with AUHAL. Both are converted to 48 kHz / stereo by the same
+  framer and sent in the same PCM v2 / Opus / v1 formats on UDP `42730`
+  (TCP `42731` over `adb reverse`).
+- **Receive** — the two uplink lanes play through AUHAL output units to the
+  devices chosen on 接收; the default device is listed first. A device change
+  applies the next time the phone starts that lane, while 音量/增益 act
+  immediately. The Windows "same device as capture" echo warning is not shown
+  on macOS because system capture excludes this process.
+- **Closing the window** — with 关闭窗口后继续在后台运行 on (the default),
+  closing the window keeps the app in the Dock and streaming continues; click
+  the Dock icon to reopen and use Cmd+Q to quit. Turn it off to quit when the
+  window closes. There is no menu-bar icon; the Dock is the macOS equivalent of
+  the tray.
+- **Permissions** — the first capture raises the system prompt for **麦克风**
+  (microphone source) or **屏幕与系统音频录制** (system-sound source, macOS
+  13+); the firewall also asks whether AudioDrop may accept incoming
+  connections when the server starts. Allow them. After a denial, enable
+  AudioDrop in System Settings → Privacy & Security → Microphone / Screen &
+  System Audio Recording and restart the app; an ad-hoc rebuild can be treated
+  as a new app and prompt again. The DMG is ad-hoc signed and not notarized: a
+  downloaded copy is quarantined, and on macOS 15+ right-click → Open no longer
+  bypasses Gatekeeper — use System Settings → Privacy & Security → **Open
+  Anyway**, or run `xattr -dr com.apple.quarantine /Applications/AudioDrop.app`.
+- **macOS versions** — the app targets macOS 12.0+; system-sound capture needs
+  macOS 13+, while microphone capture, uplink playback and the UI work on 12+.
+  macOS 15 is tested; macOS 26+ is forward-compatible. On a Mac without Metal
+  (some virtual machines) the UI falls back to OpenGL 3.2 Core automatically.
+- **Apple Silicon** — the published DMG is Intel x64; run it through Rosetta 2
+  or build the native `arm64` package on an arm64 Mac with
+  `desktop/build-macos.sh`.
+
 ## Android app
 
 Four tabs: **首页**, **注入**, **声音**, **设置**.
@@ -231,6 +274,10 @@ started from the app itself, so the ball asks you to open AudioDrop for
 | 未接管（诊断） | re-open the target app; if it stays on the real mic, the ROM does not honour audio-policy injection |
 | 卡顿 / 断音 | raise 抖动缓冲 (or 预缓冲 on legacy PCM v1), raise 缓冲区倍数, enable Wi-Fi 高性能锁, leave battery optimisation alone |
 | 只有 TCP（adb reverse）时没有电脑声音 | forward all three ports (42730/42731/42732 TCP); 42731 carries the v2 downlink |
+| macOS: Gatekeeper 阻止打开下载的 DMG | System Settings → Privacy & Security → Open Anyway, or `xattr -dr com.apple.quarantine /Applications/AudioDrop.app` |
+| macOS: 麦克风/屏幕与系统音频录制未授权 | enable AudioDrop in System Settings → Privacy & Security, then restart the app; an ad-hoc rebuild may prompt again |
+| macOS: 系统声音采集需要 macOS 13 或更高版本 | ScreenCaptureKit audio capture starts at macOS 13; use the microphone source on macOS 12, or update macOS |
+| macOS: 启动后提示已在运行 | only one instance runs; click the existing app in the Dock, or quit it with Cmd+Q and relaunch |
 
 ## Ports
 
