@@ -71,14 +71,17 @@ The script:
    takes several minutes.
 3. Configures `desktop/app` with CMake (Ninja when available), builds
    `AudioDrop.app` + `pcm_v2_test` and runs the unit tests.
-4. Ad-hoc signs the bundle (`codesign --force --deep --sign -`) and packages
-   `dist/AudioDrop-macos-<x64|arm64>.dmg` containing `AudioDrop.app` and an
-   `Applications` symlink; `hdiutil verify` checks the image, and its SHA-256
-   is printed at the end.
+4. Normalizes the bundle permissions (directories 755, files 644,
+   `Contents/MacOS/*` 755), ad-hoc signs it (`codesign --force --deep --sign -`)
+   and packages `dist/AudioDrop-macos-<x64|arm64>.dmg` containing
+   `AudioDrop.app` and an `Applications` symlink; `hdiutil verify` checks the
+   image, and its SHA-256 is printed at the end.
 
 The bundle id is `io.github.sheenling.AudioDrop`; `Info.plist.in` sets
-`LSMinimumSystemVersion=12.0` and the microphone / screen & system audio usage
-strings. The UI uses Cocoa + Metal (`imgui_impl_osx` + `imgui_impl_metal`);
+`CFBundleIconFile=AppIcon`, `LSMinimumSystemVersion=12.0` and the microphone /
+screen & system audio / audio capture / local network usage strings. The app
+icon is `desktop/app/AppIcon.icns` (the only icon source in the repo; CMake
+copies it into `Contents/Resources/`). The UI uses Cocoa + Metal (`imgui_impl_osx` + `imgui_impl_metal`);
 when `MTLCreateSystemDefaultDevice()` returns nil (for example a VMware guest)
 it falls back to `NSOpenGLView` (OpenGL 3.2 Core, hardware or Apple Software
 Renderer) with `imgui_impl_opengl3`. One binary targets macOS 12.0 and above —

@@ -2,18 +2,31 @@
 // 3.2 Core fallback when Metal is unavailable). main.cpp stays plain C++: everything AppKit /
 // Objective-C lives in macos_shell.mm.
 //
-// Layout units are AppKit points: the caller opens a 1030x650 pt window at g_scale 0.9 (the Mac
+// Layout units are AppKit points: the caller opens a 920x600 pt window at g_scale 0.85 (the Mac
 // type scale). ImGui's DisplayFramebufferScale comes from the window's backingScaleFactor, so
 // Retina screens render and rasterize text at native density. The window is clamped to the screen's
-// visible area, kept at least 880x560 pt, and its frame is remembered between launches.
+// visible area, kept at least 820x520 pt, and its frame is remembered between launches.
+//
+// The app is light-only (forced Aqua appearance even in Dark Mode). Cmd+Q / Dock Quit / logout run
+// the registered termination handler and then let AppKit end the process; closing the window with
+// "keep running in the background" off, SIGINT/SIGTERM/SIGHUP return to main() for a full shutdown.
 
 #pragma once
 
 #ifdef __APPLE__
 
+#include <functional>
 #include <string>
 
 namespace platform_mac {
+
+/**
+ * If another copy of AudioDrop is already running, ask LaunchServices to reopen it (which
+ * activates it and shows a window hidden with "keep running in the background") and return true.
+ * Call at the top of main() before opening the log and settings: the log is truncated on startup,
+ * so a second launch must hand off before touching it. Returns false when this is the only copy.
+ */
+bool handoff_to_running_instance();
 
 /**
  * Creates NSApplication, the main menu, the window (clamped to the screen's visible area, frame
@@ -29,7 +42,10 @@ bool init(int width, int height, const char* title, std::string& err);
  *  and font setup. */
 bool init_imgui();
 
-/** Drains the NSApplication event queue and reports whether the app should quit / window is idle. */
+/** Drains the NSApplication event queue and reports whether the app should quit (window close
+ *  with "keep running in the background" off, or SIGINT/SIGTERM/SIGHUP) and whether the window is
+ *  hidden, minimised or fully occluded. Cmd+Q / Dock Quit / logout do not travel through here:
+ *  AppKit ends the process inside the terminate path after calling the termination handler. */
 void poll(bool* should_quit, bool* window_hidden);
 
 /** Starts one frame (acquires a drawable, sets the clear pass, runs the ImGui backend NewFrame).
@@ -41,6 +57,12 @@ void end_frame();
 
 /** Shuts the ImGui backends down and releases the window. Call before ImGui::DestroyContext(). */
 void shutdown();
+
+/** Registers the cleanup run on the main thread when AppKit is about to end the process (Cmd+Q,
+ *  Dock Quit, logout/shutdown), just before -[NSApplication terminate:] exits. It must stop the
+ *  server and save the config, matching main()'s own exit path; keep it bounded and non-UI.
+ *  Window-close quits and signals do not use it: those return to main() and run the full shutdown. */
+void set_termination_handler(std::function<void()> handler);
 
 /** Sleep for `ms` milliseconds (idle path when the window is hidden/occluded). */
 void idle_wait(int ms);

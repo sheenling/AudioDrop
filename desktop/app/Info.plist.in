@@ -8,6 +8,8 @@
 	<string>AudioDrop</string>
 	<key>CFBundleExecutable</key>
 	<string>${MACOSX_BUNDLE_EXECUTABLE_NAME}</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>${MACOSX_BUNDLE_GUI_IDENTIFIER}</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -34,6 +36,8 @@
 	<string>AudioDrop 采集系统正在播放的声音并发送到手机（需要“屏幕与系统音频录制”权限）。 / AudioDrop captures system audio to send to your phone (Screen &amp; System Audio Recording permission).</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>AudioDrop 采集系统正在播放的声音并发送到手机。 / AudioDrop captures system audio to send to your phone.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>AudioDrop 通过局域网与手机上的 AudioDrop 传输声音（电脑作为监听端）。 / AudioDrop streams audio to and from the AudioDrop app on your phone over the local network.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>${MACOSX_BUNDLE_COPYRIGHT}</string>
 </dict>

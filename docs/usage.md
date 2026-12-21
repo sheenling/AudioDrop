@@ -120,16 +120,20 @@ protocol and ports as the Windows agent below.
   on macOS because system capture excludes this process.
 - **Closing the window** — with 关闭窗口后继续在后台运行 on (the default),
   closing the window keeps the app in the Dock and streaming continues; click
-  the Dock icon to reopen and use Cmd+Q to quit. Turn it off to quit when the
-  window closes. There is no menu-bar icon; the Dock is the macOS equivalent of
-  the tray.
+  the Dock icon, or launch AudioDrop again (only one instance runs — a second
+  launch brings the existing window back and to the front without touching its
+  log), to reopen it, and use Cmd+Q to quit. Turn it off to quit when the window
+  closes. The menu bar has the standard AudioDrop and Window menus (⌘W close,
+  ⌘M minimize, ⌘Q quit — which stops the server and saves settings). The window
+  opens at 920×600 pt (min 820×520 pt) and remembers its frame. There is no
+  menu-bar icon; the Dock is the macOS equivalent of the tray.
 - **Permissions** — the first capture raises the system prompt for **麦克风**
   (microphone source) or **屏幕与系统音频录制** (system-sound source, macOS
   13+); the firewall also asks whether AudioDrop may accept incoming
-  connections when the server starts. Allow them. After a denial, enable
-  AudioDrop in System Settings → Privacy & Security → Microphone / Screen &
-  System Audio Recording and restart the app; an ad-hoc rebuild can be treated
-  as a new app and prompt again. The DMG is ad-hoc signed and not notarized: a
+  connections when the server starts, and macOS 15+ may ask for local-network
+  access. Allow them. After a denial, enable AudioDrop in System Settings →
+  Privacy & Security → Microphone / Screen & System Audio Recording and restart
+  the app; an ad-hoc rebuild can be treated as a new app and prompt again. The DMG is ad-hoc signed and not notarized: a
   downloaded copy is quarantined, and on macOS 15+ right-click → Open no longer
   bypasses Gatekeeper — use System Settings → Privacy & Security → **Open
   Anyway**, or run `xattr -dr com.apple.quarantine /Applications/AudioDrop.app`.

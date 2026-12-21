@@ -2052,8 +2052,13 @@ static void page_settings()
     if (checkbox(T("打开程序后自动开始", "Start automatically when the app opens"), &g_set.auto_start)) {
         save_config();
     }
+#ifdef __APPLE__
+    muted(T("只影响本次启动后的行为，不会写入登录项。",
+            "Only affects this launch; nothing is added to login items."));
+#else
     muted(T("只影响本次启动后的行为，不会写入开机启动项。",
             "Only affects this launch; nothing is added to Windows start-up."));
+#endif
     ImGui::Dummy(ImVec2(0, 6 * g_scale));
     // The stream is meant to run for hours, so closing the window keeps the app running in the
     // background instead of ending it. Some people want X to quit for real, hence the switch.
@@ -2566,13 +2571,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 // macos_shell.mm (Cocoa window + CAMetalLayer + ImGui OSX/Metal backends).
 static int run_app_mac(int argc, char** argv)
 {
+    // Hand off to an already-running copy before opening the log: the logger truncates
+    // audiodrop.log on startup, which would wipe the running instance's log. LaunchServices
+    // reopens that instance (also restoring a window hidden with "keep running in the background").
+    if (platform_mac::handoff_to_running_instance()) {
+        return 0;
+    }
+
     // macOS lays the window out in AppKit points (1 pt = 1 logical pixel). The shared UI was tuned
     // on Windows at 100% DPI (15.5 px body text); macOS apps use 13 pt body text, so the Mac shell
-    // renders at 0.9x and opens at 1030x650 pt — compact enough to sit beside the menu bar and Dock
-    // on a 1280x800 MacBook screen, while the reading column stays close to its designed width.
-    constexpr int kMacWindowW = 1030;
-    constexpr int kMacWindowH = 650;
-    constexpr float kMacUiScale = 0.9f;
+    // renders at 0.85x (13.2 pt body, 11 pt small, 19.6 pt headings) and opens at 920x600 pt —
+    // compact beside the menu bar and Dock on a 1280x800 MacBook screen, while the reading column
+    // keeps its designed width.
+    constexpr int kMacWindowW = 920;
+    constexpr int kMacWindowH = 600;
+    constexpr float kMacUiScale = 0.85f;
 
     try {
         auto logger = spdlog::basic_logger_mt("file", log_path(), true);
@@ -2594,11 +2607,19 @@ static int run_app_mac(int argc, char** argv)
     }
     // Keep the macOS "keep running after closing the window" default aligned with the setting.
     platform_mac::set_close_to_background(g_set.close_to_tray);
+    // Cmd+Q / Dock Quit / logout end the process inside AppKit's terminate path, so give the shell
+    // the same stop-server + save-config step the window-close exit runs below.
+    platform_mac::set_termination_handler([] {
+        if (is_running()) {
+            server_stop();
+        }
+        save_config();
+    });
 
     std::string shell_error;
     if (!platform_mac::init(kMacWindowW, kMacWindowH, "AudioDrop", shell_error)) {
         if (shell_error.empty()) {
-            return 0; // another instance is already running and was brought to the front
+            return 0; // another instance started in the meantime and was brought to the front
         }
         spdlog::error("window init failed: {}", shell_error);
         std::fprintf(stderr, "AudioDrop: %s\n", shell_error.c_str());
@@ -2606,7 +2627,7 @@ static int run_app_mac(int argc, char** argv)
     }
 
     // Layout is in AppKit points; Retina density comes from ImGui's DisplayFramebufferScale, so
-    // g_scale only sets the Mac type scale (0.9x -> ~14 pt body text), independent of display DPI.
+    // g_scale only sets the Mac type scale (0.85x -> ~13.2 pt body text), independent of display DPI.
     g_scale = kMacUiScale;
 
     IMGUI_CHECKVERSION();

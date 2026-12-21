@@ -186,6 +186,12 @@ if [[ -z "$APP" || ! -d "$APP" ]]; then
   exit 1
 fi
 
+# The VMware shared folder reports files as 0700; normalize the bundle so an app dragged to
+# /Applications is readable by every user on the Mac (resources 0644, directories 0755).
+find "$APP" -type d -exec chmod 755 {} +
+find "$APP" -type f -exec chmod 644 {} +
+chmod 755 "$APP/Contents/MacOS/"*
+
 echo ">> ad-hoc signing"
 codesign --force --deep --sign - --timestamp=none "$APP"
 codesign --verify --verbose=2 "$APP"

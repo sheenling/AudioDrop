@@ -20,16 +20,34 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <csignal>
+#include <functional>
 #include <string>
 #include <thread>
+#include <unistd.h>
 
 // ---------------------------------------------------------------- view / delegate
 
-/** Plain layer-backed view: AppKit never draws into it, the Metal layer is presented directly. */
+/**
+ * Layer-backed Metal view. AppKit owns the layer tree and creates our CAMetalLayer through
+ * -makeBackingLayer (the documented "custom Metal view" pattern). This matters because
+ * ImGui_ImplOSX_Init() adds its KeyEventResponder as a subview: assigning view.layer directly
+ * after wantsLayer=YES would turn the view into a layer-hosting view, which does not support
+ * subviews or AppKit's layer management.
+ */
 @interface ADMainView : NSView
 @end
 
 @implementation ADMainView
+- (CALayer*)makeBackingLayer
+{
+    return [CAMetalLayer layer];
+}
+- (BOOL)wantsUpdateLayer
+{
+    return YES;
+}
 - (BOOL)isOpaque
 {
     return YES;
@@ -83,7 +101,30 @@ static bool g_use_metal = false;
 static bool g_imgui_ready = false;
 static NSOpenGLContext* g_gl_context = nil;
 static bool g_close_to_background = true;
+static bool g_termination_handled = false;
+static std::function<void()> g_termination_handler;
+static volatile std::sig_atomic_t g_signal_quit = 0;
 static float g_clear_color[3] = { 0.976f, 0.996f, 1.0f };
+
+/** macOS 14 deprecates activateIgnoringOtherApps: in favour of the cooperative activate request. */
+static void activate_app()
+{
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+}
+
+/** SIGINT / SIGTERM / SIGHUP ask the main loop to take the normal shutdown path (stop the
+ *  server, save the config); a second signal while that is still running exits immediately. */
+static void handle_quit_signal(int sig)
+{
+    if (g_signal_quit != 0) {
+        _exit(128 + sig);
+    }
+    g_signal_quit = sig;
+}
 
 /** Hardware-accelerated OpenGL 3.2 Core if available, else the Apple Software Renderer. */
 static NSOpenGLPixelFormat* create_gl_pixel_format()
@@ -130,48 +171,128 @@ static NSOpenGLPixelFormat* create_gl_pixel_format()
 {
     (void)sender;
     if (!flag && g_window) {
+        if (g_window.isMiniaturized) {
+            [g_window deminiaturize:nil];
+        }
         [g_window makeKeyAndOrderFront:nil];
     }
-    [NSApp activateIgnoringOtherApps:YES];
+    activate_app();
     return YES;
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender
 {
     (void)sender;
-    // Cmd+Q / Dock "Quit" must run the normal shutdown path in main.cpp (stop server, save config).
-    self.shouldQuit = YES;
-    return NSTerminateCancel;
+    // Cmd+Q / Dock "Quit" / logout: AppKit ends the process as soon as this returns
+    // NSTerminateNow, so run the same stop-the-server + save-the-config step that main() runs on
+    // a window-close quit. Cleanup has to happen here rather than from the main loop: returning
+    // NSTerminateLater parks -[NSApplication terminate:] in a nested AppKit loop waiting for the
+    // reply, so a manual main loop would never get control back to send it. Repeated requests
+    // during the same quit simply proceed to terminate.
+    if (g_termination_handled) {
+        return NSTerminateNow;
+    }
+    g_termination_handled = true;
+    if (g_termination_handler) {
+        try {
+            g_termination_handler();
+        } catch (...) {
+            // Never let a cleanup exception stop AppKit from terminating.
+        }
+    }
+    return NSTerminateNow;
+}
+
+- (BOOL)applicationSupportsSecureRestorableState:(NSApplication*)app
+{
+    (void)app;
+    return YES;
 }
 
 @end
 
 namespace platform_mac {
 
+static bool handoff_to_running_instance_impl()
+{
+    // Single instance: two copies would fight over the TCP/UDP ports. Hand off to LaunchServices,
+    // which sends the running copy a reopen request (showing a window that was hidden with "keep
+    // running in the background") and brings it to the front; the caller then exits quietly.
+    NSString* bundle_id = [[NSBundle mainBundle] bundleIdentifier];
+    if (!bundle_id) {
+        return false;
+    }
+    const pid_t self_pid = getpid();
+    for (NSRunningApplication* other in
+         [NSRunningApplication runningApplicationsWithBundleIdentifier:bundle_id]) {
+        if (other.processIdentifier != self_pid && !other.terminated) {
+            // Target the running copy's own bundle, not ours: the two launches may come from
+            // different paths (e.g. Applications and a mounted DMG) with the same bundle id.
+            NSURL* bundle_url = other.bundleURL;
+            if (bundle_url) {
+                NSWorkspaceOpenConfiguration* config = [NSWorkspaceOpenConfiguration configuration];
+                config.activates = YES;
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                [[NSWorkspace sharedWorkspace]
+                    openApplicationAtURL:bundle_url
+                           configuration:config
+                       completionHandler:^(NSRunningApplication* app, NSError* error) {
+                         (void)app;
+                         (void)error;
+                         dispatch_semaphore_signal(sem);
+                       }];
+                // The completion handler runs on an internal queue, not the main thread.
+                if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW,
+                                                               (int64_t)(2 * NSEC_PER_SEC))) != 0) {
+                    [other activateWithOptions:NSApplicationActivateAllWindows];
+                }
+            } else {
+                [other activateWithOptions:NSApplicationActivateAllWindows];
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool handoff_to_running_instance()
+{
+    @autoreleasepool {
+        return handoff_to_running_instance_impl();
+    }
+}
+
 bool init(int width, int height, const char* title, std::string& err)
 {
     @autoreleasepool {
+        // Also checked at the top of main() before the log is opened; repeated here so init() never
+        // registers a second Dock tile or window if another copy appeared in between.
+        if (handoff_to_running_instance_impl()) {
+            return false;
+        }
+
         NSApplication* app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
 
-        // Single instance: two copies would fight over the TCP/UDP ports. Bring the existing one
-        // forward and let the caller exit quietly (err stays empty).
-        NSString* bundle_id = [[NSBundle mainBundle] bundleIdentifier];
-        if (bundle_id) {
-            const pid_t self_pid = [NSRunningApplication currentApplication].processIdentifier;
-            for (NSRunningApplication* other in
-                 [NSRunningApplication runningApplicationsWithBundleIdentifier:bundle_id]) {
-                if (other.processIdentifier != self_pid && !other.terminated) {
-                    [other activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-                    return false;
-                }
-            }
-        }
+        // The stream should always get to run main.cpp's stop-and-save path before the process
+        // exits; sudden termination would let the system kill a responsive app without asking.
+        [[NSProcessInfo processInfo] disableSuddenTermination];
+        std::signal(SIGINT, handle_quit_signal);
+        std::signal(SIGTERM, handle_quit_signal);
+        std::signal(SIGHUP, handle_quit_signal);
+
+        // The UI is light-only; force Aqua so Dark Mode does not pair a dark title bar and dark
+        // system panels with a light canvas (NSRequiresAquaSystemAppearance is deprecated).
+        NSAppearance* aqua = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        app.appearance = aqua;
 
         g_delegate = [[ADAppDelegate alloc] init];
         app.delegate = g_delegate;
 
-        // Minimal main menu: without one Cmd+Q / Cmd+H do nothing in a hand-built app.
+        // Main menu: without one Cmd+Q / Cmd+H do nothing in a hand-built app. There is
+        // deliberately no Edit menu: ImGui handles Cmd+C/V/X/A/Z itself, and AppKit items bound to
+        // paste:/copy: would find no responder in the ImGui view and beep. The Window menu wires
+        // Cmd+W / Cmd+M to NSWindow's own actions.
         NSMenu* menubar = [[NSMenu alloc] init];
         NSMenuItem* app_item = [[NSMenuItem alloc] init];
         [menubar addItem:app_item];
@@ -181,10 +302,29 @@ bool init(int width, int height, const char* title, std::string& err)
                      keyEquivalent:@""];
         [app_menu addItem:[NSMenuItem separatorItem]];
         [app_menu addItemWithTitle:@"Hide AudioDrop" action:@selector(hide:) keyEquivalent:@"h"];
+        NSMenuItem* hide_others = [app_menu addItemWithTitle:@"Hide Others"
+                                                      action:@selector(hideOtherApplications:)
+                                               keyEquivalent:@"h"];
+        hide_others.keyEquivalentModifierMask =
+            NSEventModifierFlagCommand | NSEventModifierFlagOption;
+        [app_menu addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
         [app_menu addItem:[NSMenuItem separatorItem]];
         [app_menu addItemWithTitle:@"Quit AudioDrop" action:@selector(terminate:) keyEquivalent:@"q"];
         app_item.submenu = app_menu;
+
+        NSMenuItem* window_item = [[NSMenuItem alloc] init];
+        [menubar addItem:window_item];
+        NSMenu* window_menu = [[NSMenu alloc] initWithTitle:@"Window"];
+        [window_menu addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"w"];
+        [window_menu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+        [window_menu addItemWithTitle:@"Zoom" action:@selector(performZoom:) keyEquivalent:@""];
+        [window_menu addItem:[NSMenuItem separatorItem]];
+        [window_menu addItemWithTitle:@"Bring All to Front"
+                               action:@selector(arrangeInFront:)
+                        keyEquivalent:@""];
+        window_item.submenu = window_menu;
         app.mainMenu = menubar;
+        app.windowsMenu = window_menu;
 
         [app finishLaunching];
 
@@ -198,14 +338,14 @@ bool init(int width, int height, const char* title, std::string& err)
             }
         }
 
-        // Minimum content size: below ~880x560 pt the source chips and card rows get cramped.
-        static const CGFloat kMinContentW = 880.0;
-        static const CGFloat kMinContentH = 560.0;
+        // Minimum content size: below 820x520 pt the source chips and card rows get cramped.
+        static const CGFloat kMinContentW = 820.0;
+        static const CGFloat kMinContentH = 520.0;
         NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                   NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
         NSRect content_rect = NSMakeRect(0, 0, width, height);
         // Keep the default window inside the screen's visible frame (the caller asks for
-        // 1030x650 pt, which fits a 1280x800 display; smaller screens get a slightly smaller
+        // 920x600 pt, which fits a 1280x800 display; smaller screens get a slightly smaller
         // window instead of one that hangs under the Dock or off the right edge).
         if (NSScreen* screen = [NSScreen mainScreen]) {
             const NSRect visible = screen.visibleFrame;
@@ -223,6 +363,10 @@ bool init(int width, int height, const char* title, std::string& err)
                                                     defer:NO];
         g_window.title = [NSString stringWithUTF8String:(title ? title : "AudioDrop")];
         g_window.releasedWhenClosed = NO;
+        g_window.appearance = aqua;
+        // ImGui's OSX backend tracks hover/tooltips/cursor changes through mouse-moved events,
+        // which NSWindow does not generate unless asked to.
+        g_window.acceptsMouseMovedEvents = YES;
         // Single-window utility: skip AppKit's generic state restoration and remember just the
         // frame (macOS convention: reopen at the size and position last used).
         g_window.restorable = NO;
@@ -236,17 +380,34 @@ bool init(int width, int height, const char* title, std::string& err)
 
         const NSRect view_frame = NSMakeRect(0, 0, content_rect.size.width, content_rect.size.height);
         if (g_use_metal) {
-            g_view = [[ADMainView alloc] initWithFrame:view_frame];
-            g_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-            g_view.wantsLayer = YES;
-            g_layer = [CAMetalLayer layer];
-            g_layer.device = g_device;
-            g_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-            g_layer.framebufferOnly = YES;
-            g_layer.contentsScale = g_window.backingScaleFactor;
-            g_layer.allowsNextDrawableTimeout = YES;
-            g_layer.displaySyncEnabled = YES;
-            g_view.layer = g_layer;
+            // Layer-backed view: wantsLayer makes AppKit call makeBackingLayer, which hands back
+            // our CAMetalLayer (see ADMainView). The layer stays owned by AppKit, so ImGui's
+            // KeyEventResponder subview and resize/backing-scale management keep working.
+            ADMainView* metal_view = [[ADMainView alloc] initWithFrame:view_frame];
+            metal_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            metal_view.wantsLayer = YES;
+            CALayer* backing = metal_view.layer;
+            if (![backing isKindOfClass:[CAMetalLayer class]]) {
+                err = "could not create a Metal layer";
+                return false;
+            }
+            CAMetalLayer* layer = (CAMetalLayer*)backing;
+            layer.device = g_device;
+            layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            layer.framebufferOnly = YES;
+            layer.opaque = YES;
+            layer.allowsNextDrawableTimeout = YES;
+            layer.displaySyncEnabled = YES;
+            layer.contentsScale = g_window.backingScaleFactor;
+            // Shaders write sRGB-encoded values into a BGRA8Unorm texture; tag the drawable as sRGB
+            // so Core Animation maps the colours correctly on wide-gamut (P3) displays.
+            CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if (srgb) {
+                layer.colorspace = srgb;
+                CGColorSpaceRelease(srgb);
+            }
+            g_layer = layer;
+            g_view = metal_view;
         } else {
             // No Metal device (e.g. a VMware / virtual GPU): fall back to OpenGL 3.2 Core, which
             // macOS provides through the Apple Software Renderer even without a Metal GPU.
@@ -274,7 +435,7 @@ bool init(int width, int height, const char* title, std::string& err)
         g_window.contentView = g_view;
         [g_window makeFirstResponder:g_view];
         [g_window makeKeyAndOrderFront:nil];
-        [app activateIgnoringOtherApps:YES];
+        activate_app();
         return true;
     }
 }
@@ -328,8 +489,10 @@ void poll(bool* should_quit, bool* window_hidden)
             }
             [NSApp sendEvent:ev];
         }
-        if (g_delegate && [g_delegate shouldQuit] && should_quit) {
-            *should_quit = true;
+        if (should_quit) {
+            if ((g_delegate && [g_delegate shouldQuit]) || g_signal_quit != 0) {
+                *should_quit = true;
+            }
         }
         if (window_hidden) {
             bool hidden = true;
@@ -369,9 +532,15 @@ bool begin_frame()
         if (!g_layer || !g_queue || !g_device) {
             return false;
         }
+        // Backing-pixel drawable size: convertSizeToBacking follows the window as it moves between
+        // Retina and non-Retina displays (window.backingScaleFactor changes there too).
+        const NSSize backing = [g_view convertSizeToBacking:bounds.size];
+        const CGSize drawable_size = CGSizeMake(std::max<CGFloat>(1.0, (CGFloat)std::round(backing.width)),
+                                                std::max<CGFloat>(1.0, (CGFloat)std::round(backing.height)));
         const CGFloat scale = g_window.backingScaleFactor;
-        g_layer.contentsScale = scale;
-        const CGSize drawable_size = CGSizeMake(bounds.size.width * scale, bounds.size.height * scale);
+        if (g_layer.contentsScale != scale) {
+            g_layer.contentsScale = scale;
+        }
         if (!CGSizeEqualToSize(g_layer.drawableSize, drawable_size)) {
             g_layer.drawableSize = drawable_size;
         }
@@ -471,7 +640,13 @@ void shutdown()
         g_queue = nil;
         g_device = nil;
         g_delegate = nil;
+        g_termination_handler = nullptr;
     }
+}
+
+void set_termination_handler(std::function<void()> handler)
+{
+    g_termination_handler = std::move(handler);
 }
 
 void idle_wait(int ms)
@@ -500,10 +675,15 @@ std::string config_dir()
                        appropriateForURL:nil
                                   create:YES
                                    error:nil];
-        if (!url) {
+        // URLForDirectory can fail on a broken home directory; fall back to the conventional path
+        // instead of silently writing settings next to the current working directory.
+        NSString* base = url ? [url path]
+                             : [[NSHomeDirectory() stringByAppendingPathComponent:@"Library"]
+                                   stringByAppendingPathComponent:@"Application Support"];
+        if (!base) {
             return ".";
         }
-        NSString* dir = [[url path] stringByAppendingPathComponent:@"AudioDrop"];
+        NSString* dir = [base stringByAppendingPathComponent:@"AudioDrop"];
         if (![fm fileExistsAtPath:dir]) {
             [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
         }
@@ -597,12 +777,22 @@ void open_sound_settings()
 {
     @autoreleasepool {
         NSWorkspace* ws = [NSWorkspace sharedWorkspace];
-        NSURL* modern = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.Sound-Settings.extension"];
-        if (!modern || ![ws openURL:modern]) {
-            NSURL* legacy = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.sound"];
-            if (legacy) {
-                [ws openURL:legacy];
-            }
+        // Ventura (13) moved System Preferences to System Settings and renamed the Sound pane's
+        // extension identifier; Monterey and older still use the legacy preference pane id.
+        NSURL* primary = nil;
+        NSURL* fallback = nil;
+        if (@available(macOS 13.0, *)) {
+            primary = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.Sound-Settings.extension"];
+            fallback = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.sound"];
+        } else {
+            primary = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.sound"];
+            fallback = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.Sound-Settings.extension"];
+        }
+        if (primary && [ws openURL:primary]) {
+            return;
+        }
+        if (fallback) {
+            [ws openURL:fallback];
         }
     }
 }

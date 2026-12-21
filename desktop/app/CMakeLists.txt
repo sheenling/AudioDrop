@@ -35,6 +35,7 @@ if(APPLE)
     add_executable(audiodrop MACOSX_BUNDLE
         src/main.cpp
         src/macos_shell.mm
+        AppIcon.icns
         ${CORE_DIR}/audio_manager.cpp
         ${CORE_DIR}/network_manager.cpp
         ${CORE_DIR}/render_manager.cpp
@@ -49,6 +50,8 @@ if(APPLE)
     # Our own Objective-C++ (AppKit / ScreenCaptureKit / AUHAL) is ARC-managed. The imgui
     # backends come from the vcpkg imgui port (osx-binding + metal-binding) which compiles them
     # with its own flags.
+    # Bundle the macOS app icon into Contents/Resources; Info.plist points at it via CFBundleIconFile.
+    set_source_files_properties(AppIcon.icns PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
     set_source_files_properties(
         src/macos_shell.mm
         ${CORE_DIR}/macos/audio_manager_impl.mm
@@ -94,6 +97,7 @@ if(APPLE)
         MACOSX_BUNDLE_GUI_IDENTIFIER "io.github.sheenling.AudioDrop"
         MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
         MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_ICON_FILE "AppIcon"
         MACOSX_BUNDLE_INFO_STRING "AudioDrop ${PROJECT_VERSION}"
         MACOSX_BUNDLE_COPYRIGHT "Copyright 2026 the AudioDrop authors"
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Info.plist.in"

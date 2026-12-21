@@ -694,7 +694,9 @@ public:
         }
 
         _channels = channels;
-        _buf.resize((size_t)4096 * (size_t)_channels);
+        // Pre-size for the maximum slice requested below: the realtime input callback must never
+        // allocate (a heap resize on the audio thread can glitch or block).
+        _buf.resize(kMaxSliceFrames * (size_t)_channels);
 
         AudioComponentDescription desc {};
         desc.componentType = kAudioUnitType_Output;
@@ -750,11 +752,13 @@ public:
             return false;
         }
 
-        UInt32 max_frames = 4096;
+        UInt32 max_frames = (UInt32)kMaxSliceFrames;
         st = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &max_frames,
                                   sizeof(max_frames));
         if (st != noErr) {
-            // Not fatal: the render callback grows its buffer if a slice ever exceeds 4096 frames.
+            // Not fatal: the callback buffer already holds kMaxSliceFrames frames (far above the
+            // unit's default ~1K-frame slices) and fails cleanly instead of resizing on the audio
+            // thread if a unit ever asks for more.
             spdlog::warn("could not raise microphone MaximumFramesPerSlice ({}); continuing", (int)st);
         }
 
@@ -800,6 +804,10 @@ public:
     }
 
 private:
+    // Requested as the unit's MaximumFramesPerSlice and pre-allocated in start(); the realtime
+    // callback never grows the buffer.
+    static constexpr size_t kMaxSliceFrames = 8192;
+
     static OSStatus input_callback(void* ref, AudioUnitRenderActionFlags* flags, const AudioTimeStamp* ts,
                                    UInt32 bus, UInt32 frames, AudioBufferList* /*data*/)
     {
@@ -808,8 +816,16 @@ private:
             return noErr;
         }
         const size_t samples = (size_t)frames * (size_t)self->_channels;
-        if (self->_buf.size() < samples) {
-            self->_buf.resize(samples);
+        if (samples > self->_buf.size()) {
+            // Never resize on the realtime thread: the buffer is sized for kMaxSliceFrames, which
+            // is also the unit's MaximumFramesPerSlice. A slice beyond it is a hard failure rather
+            // than an allocation in the audio callback.
+            if (!self->_callback_failed.exchange(true, std::memory_order_acq_rel)) {
+                spdlog::error("AudioUnitRender slice too large: {} frames (buffer holds {} frames)", frames,
+                              kMaxSliceFrames);
+                self->_state->fail(fmt::format("microphone capture failed ({} frames exceeds the buffer)", frames));
+            }
+            return noErr;
         }
         AudioBufferList abl {};
         abl.mNumberBuffers = 1;
