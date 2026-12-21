@@ -44,7 +44,7 @@ working through the v1 handshake fallback.
 | | |
 |---|---|
 | Windows | 10 / 11, 64-bit. The installer is per-user (no admin). A machine without the VC++ 2015-2022 redistributable needs it installed. |
-| macOS | 12.0+ (Monterey or newer), including macOS 15 and 26+. The shipped `x64` DMG is for Intel Macs; on Apple Silicon run it through Rosetta 2 or build the native `arm64` package on an arm64 Mac. System-sound capture needs macOS 13+ (mic capture, uplink and UI work on 12+). UI is Cocoa + Metal (layer-backed view) with an OpenGL 3.2 Core fallback for Macs/VMs without Metal; the bundle includes the app icon, App/Window menus, saves and clamps its window frame, and runs only one instance (a second launch brings the existing window back, including from the background). The Mac UI uses a 0.85× type scale (≈13.2 pt body text) and a 920×600 pt default window (min 820×520 pt) so it fits a 1280×800 MacBook screen beside the menu bar and Dock. |
+| macOS | 12.0+ (Monterey or newer), including macOS 15 and 26+. The shipped `x64` DMG is for Intel Macs; on Apple Silicon run it through Rosetta 2 or build the native `arm64` package on an arm64 Mac. System-sound capture needs macOS 13+ (mic capture, uplink and UI work on 12+). UI is Cocoa + Metal (layer-backed view) with an OpenGL 3.2 Core fallback for Macs/VMs without Metal; the bundle includes the app icon, App/Window menus, saves and clamps its window frame, and runs only one instance (a second launch brings the existing window back, including from the background). The Mac UI uses a 0.70× type scale (≈10.9 pt body text) and a 720×480 pt default window (min 680×430 pt) so it stays compact beside the menu bar and Dock even on a 1280×800 MacBook screen. |
 | Android | 7.0+ (API 24). 麦克风 injection: Android 12+. 本机外放 capture: Android 10+. |
 | Network | Same LAN, Wi-Fi or USB tethering (or `adb reverse`). Nothing is exposed to the internet — but see the trusted-network note under [Notes](#notes). |
 
@@ -132,7 +132,7 @@ in 设置 — otherwise set the PC to `48000 Hz`.
   continues; click the Dock icon (or launch AudioDrop again — only one instance
   runs, and a second launch brings the existing window back and to the front) to
   reopen it, or turn off 设置 → 关闭窗口后继续在后台运行 if closing should quit.
-  The window opens at 920×600 pt (min 820×520 pt; resizable, pages scroll when
+  The window opens at 720×480 pt (min 680×430 pt; resizable, pages scroll when
   short) and remembers its last size and position between launches. The menu bar
   has the standard AudioDrop and Window menus (⌘W close, ⌘M minimize, ⌘Q quit);
   quitting stops the server and saves settings.

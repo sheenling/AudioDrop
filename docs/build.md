@@ -74,14 +74,19 @@ The script:
 4. Normalizes the bundle permissions (directories 755, files 644,
    `Contents/MacOS/*` 755), ad-hoc signs it (`codesign --force --deep --sign -`)
    and packages `dist/AudioDrop-macos-<x64|arm64>.dmg` containing
-   `AudioDrop.app` and an `Applications` symlink; `hdiutil verify` checks the
-   image, and its SHA-256 is printed at the end.
+   `AudioDrop.app` and an `Applications` symlink. Before creating the image the
+   staged `AudioDrop.app` directory is touched so Finder/IconServices refreshes
+   the icon when a new DMG mounts at the same `/Volumes/AudioDrop` path;
+   `hdiutil verify` checks the image, and its SHA-256 is printed at the end.
 
 The bundle id is `io.github.sheenling.AudioDrop`; `Info.plist.in` sets
 `CFBundleIconFile=AppIcon`, `LSMinimumSystemVersion=12.0` and the microphone /
 screen & system audio / audio capture / local network usage strings. The app
 icon is `desktop/app/AppIcon.icns` (the only icon source in the repo; CMake
-copies it into `Contents/Resources/`). The UI uses Cocoa + Metal (`imgui_impl_osx` + `imgui_impl_metal`);
+copies it into `Contents/Resources/`): the same mark as the Windows `app.ico`
+and the Android launcher icon, an indigo (`#3E63DD`) rounded square with three
+white waveform bars. The Mac UI renders at a 0.70× type scale in a 720×480 pt
+default window (minimum 680×430 pt). The UI uses Cocoa + Metal (`imgui_impl_osx` + `imgui_impl_metal`);
 when `MTLCreateSystemDefaultDevice()` returns nil (for example a VMware guest)
 it falls back to `NSOpenGLView` (OpenGL 3.2 Core, hardware or Apple Software
 Renderer) with `imgui_impl_opengl3`. One binary targets macOS 12.0 and above —

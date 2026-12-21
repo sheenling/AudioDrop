@@ -2,10 +2,10 @@
 // 3.2 Core fallback when Metal is unavailable). main.cpp stays plain C++: everything AppKit /
 // Objective-C lives in macos_shell.mm.
 //
-// Layout units are AppKit points: the caller opens a 920x600 pt window at g_scale 0.85 (the Mac
+// Layout units are AppKit points: the caller opens a 720x480 pt window at g_scale 0.70 (the Mac
 // type scale). ImGui's DisplayFramebufferScale comes from the window's backingScaleFactor, so
 // Retina screens render and rasterize text at native density. The window is clamped to the screen's
-// visible area, kept at least 820x520 pt, and its frame is remembered between launches.
+// visible area, kept at least 680x430 pt, and its frame is remembered between launches.
 //
 // The app is light-only (forced Aqua appearance even in Dark Mode). Cmd+Q / Dock Quit / logout run
 // the registered termination handler and then let AppKit end the process; closing the window with

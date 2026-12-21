@@ -338,15 +338,16 @@ bool init(int width, int height, const char* title, std::string& err)
             }
         }
 
-        // Minimum content size: below 820x520 pt the source chips and card rows get cramped.
-        static const CGFloat kMinContentW = 820.0;
-        static const CGFloat kMinContentH = 520.0;
+        // Minimum content size: below 680x430 pt (820x520 at the old 0.85 scale) the source chips
+        // and card rows get cramped.
+        static const CGFloat kMinContentW = 680.0;
+        static const CGFloat kMinContentH = 430.0;
         NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                   NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
         NSRect content_rect = NSMakeRect(0, 0, width, height);
         // Keep the default window inside the screen's visible frame (the caller asks for
-        // 920x600 pt, which fits a 1280x800 display; smaller screens get a slightly smaller
-        // window instead of one that hangs under the Dock or off the right edge).
+        // 720x480 pt; smaller screens get a slightly smaller window instead of one that hangs
+        // under the Dock or off the right edge).
         if (NSScreen* screen = [NSScreen mainScreen]) {
             const NSRect visible = screen.visibleFrame;
             const NSRect frame_rect = [NSWindow frameRectForContentRect:content_rect styleMask:style];

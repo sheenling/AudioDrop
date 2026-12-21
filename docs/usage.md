@@ -125,7 +125,7 @@ protocol and ports as the Windows agent below.
   log), to reopen it, and use Cmd+Q to quit. Turn it off to quit when the window
   closes. The menu bar has the standard AudioDrop and Window menus (⌘W close,
   ⌘M minimize, ⌘Q quit — which stops the server and saves settings). The window
-  opens at 920×600 pt (min 820×520 pt) and remembers its frame. There is no
+  opens at 720×480 pt (min 680×430 pt) and remembers its frame. There is no
   menu-bar icon; the Dock is the macOS equivalent of the tray.
 - **Permissions** — the first capture raises the system prompt for **麦克风**
   (microphone source) or **屏幕与系统音频录制** (system-sound source, macOS

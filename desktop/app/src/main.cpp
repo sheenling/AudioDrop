@@ -2579,13 +2579,12 @@ static int run_app_mac(int argc, char** argv)
     }
 
     // macOS lays the window out in AppKit points (1 pt = 1 logical pixel). The shared UI was tuned
-    // on Windows at 100% DPI (15.5 px body text); macOS apps use 13 pt body text, so the Mac shell
-    // renders at 0.85x (13.2 pt body, 11 pt small, 19.6 pt headings) and opens at 920x600 pt —
-    // compact beside the menu bar and Dock on a 1280x800 MacBook screen, while the reading column
-    // keeps its designed width.
-    constexpr int kMacWindowW = 920;
-    constexpr int kMacWindowH = 600;
-    constexpr float kMacUiScale = 0.85f;
+    // on Windows at 100% DPI (15.5 px body text); the Mac shell renders at 0.70x (10.9 pt body, 9.1 pt
+    // small, 16.1 pt headings) and opens at 720x480 pt — a compact panel that stays out of the way
+    // beside the menu bar and Dock, while the reading column keeps its designed line length.
+    constexpr int kMacWindowW = 720;
+    constexpr int kMacWindowH = 480;
+    constexpr float kMacUiScale = 0.70f;
 
     try {
         auto logger = spdlog::basic_logger_mt("file", log_path(), true);
@@ -2627,7 +2626,7 @@ static int run_app_mac(int argc, char** argv)
     }
 
     // Layout is in AppKit points; Retina density comes from ImGui's DisplayFramebufferScale, so
-    // g_scale only sets the Mac type scale (0.85x -> ~13.2 pt body text), independent of display DPI.
+    // g_scale only sets the Mac type scale (0.70x -> ~10.9 pt body text), independent of display DPI.
     g_scale = kMacUiScale;
 
     IMGUI_CHECKVERSION();

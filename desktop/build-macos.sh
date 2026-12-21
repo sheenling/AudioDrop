@@ -203,6 +203,11 @@ DMG_STAGE="$STAGE_ROOT/dmg"
 rm -rf "$DMG_STAGE"
 mkdir -p "$DMG_STAGE"
 ditto "$APP" "$DMG_STAGE/AudioDrop.app"
+# ditto keeps the build-tree .app directory mtime; CMake only rewrites files inside it, so the
+# directory mtime can predate an icon/UI change. Finder/IconServices cache app icons by that
+# bundle mtime and would keep showing the previous icon after mounting the new DMG at the same
+# /Volumes/AudioDrop path. Stamp the packaged bundle directory at packaging time.
+touch "$DMG_STAGE/AudioDrop.app"
 ln -s /Applications "$DMG_STAGE/Applications"
 TMP_DMG="$STAGE_ROOT/AudioDrop-macos-$ARCH.dmg"
 rm -f "$TMP_DMG"

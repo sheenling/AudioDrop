@@ -1,8 +1,9 @@
 # 16 · macOS 桌面端（Mac ↔ Android）
 
 > 状态：**macOS 移植已在 Intel Mac 上编译、单测、审计修复与协议 smoke 实测通过**（2026-12-21，macOS 15.8.1 x86_64，
-> VMware 虚拟机）。产物：`dist/AudioDrop-macos-x64.dmg`（3,716,864 字节，SHA-256
-> `13ef7750c122b96a5d0d99ce89b4231895625f46941fcd4f976e07853cae8ecb`；`AudioDrop.app` + Applications 快捷方式，
+> VMware 虚拟机；同日第二轮按反馈把界面再缩小到 0.70× / 720×480 pt，并把图标纠正为与 Windows/Android 相同的三条波形竖条标志）。
+> 产物：`dist/AudioDrop-macos-x64.dmg`（2,938,387 字节，SHA-256
+> `2347d6c62c0628ff58fb1eac566a9a874af2335d1e51dbc1aad418e8dd15abca`；`AudioDrop.app` + Applications 快捷方式，
 > 内置 `Contents/Resources/AppIcon.icns` 应用图标），ad-hoc 签名，最低 macOS 12.0，依赖库也按 12.0 构建。
 > **macOS 12–15 均受支持（15.8.1 已实测），macOS 26+ 按向前兼容设计**（详见 2.4；本机只有 15.8.1，26+ 尚未实跑）。
 > 构建命令仍是 `desktop/build-macos.sh`（自动装依赖、构建、跑单测、规范化权限、签名、打 DMG）。首次运行需手动允许
@@ -38,7 +39,7 @@
 | 界面 | ImGui + DX11 + Win32 | 同一份 `main.cpp` UI；`macos_shell.mm`（Cocoa 窗口 + 自定义 layer-backed Metal 视图 + 主菜单）+ `imgui_impl_osx` + `imgui_impl_metal`（`CAMetalLayer`；vcpkg imgui 1.93.1 的 `osx-binding`+`metal-binding`）。没有 Metal 的 Mac/VM（`MTLCreateSystemDefaultDevice()` 返回 nil）自动回退到 `NSOpenGLView` + `imgui_impl_opengl3`（OpenGL 3.2 Core，必要时 Apple Software Renderer；vcpkg 增加 `opengl3-binding`） |
 | 设置/日志位置 | 可执行文件旁（便携） | `~/Library/Application Support/AudioDrop/`（`settings.ini`、`audiodrop.log`） |
 | 后台驻留 | 关闭到托盘 | 关闭窗口后驻留 Dock（设置里可关闭；关掉则关闭窗口即退出）；窗口被隐藏/最小化/遮挡时暂停渲染、串流继续 |
-| 应用图标 | exe 资源图标 | `desktop/app/AppIcon.icns`（881,997 字节，`ic12`，10 个尺寸表示直至 1024×1024），由 CMake 拷进 `Contents/Resources/`，`Info.plist` 的 `CFBundleIconFile=AppIcon` 引用 |
+| 应用图标 | exe 资源图标（`app.ico`，靛蓝 `#3E63DD` 圆角方块 + 三条白色波形竖条） | 同一标志的 `desktop/app/AppIcon.icns`（105,980 字节，`ic12`，10 个尺寸表示直至 1024×1024；824×824 圆角瓦片居中于 1024 透明画布并带轻微烘焙阴影，各尺寸直接矢量绘制），由 CMake 拷进 `Contents/Resources/`，`Info.plist` 的 `CFBundleIconFile=AppIcon` 引用 |
 
 ### 2.1 权限（TCC）
 
@@ -77,17 +78,25 @@
   输入/输出都是 `AudioOutputUnitStop → Uninitialize → Dispose`。
 - **macOS 12 上的降级**：`ScreenCaptureKit` 音频采集是 macOS 13.0+ 的 API（代码里 `@available(macOS 13.0, *)` 守卫）。
   系统声音模式在 12.x 上会直接报“系统声音采集需要 macOS 13 或更高版本；请改用麦克风”，麦克风模式、上行播放、界面在 12.0 正常工作。
-- **界面缩放/窗口**：macOS 坐标是 AppKit point。共享 UI 原本按 Windows 100% DPI 的 15.5 px 正文设计；Mac 端按 HIG
-  的 13 pt 正文收紧为 `g_scale = 0.85`（正文 13.175 pt，小字 11.05 pt，标题 19.55 pt），默认窗口内容 **920×600 pt**
-  （整窗 920×628 pt），最小内容 **820×520 pt**（整窗 820×548 pt）：在 13" MacBook 的 1280×800 逻辑屏上，菜单栏和
-  Dock 之外仍放得下且留有余量；屏幕更小时按 `NSScreen.visibleFrame` 自动收缩。内容超高时页面纵向滚动。窗口大小/位置用
+- **界面缩放/窗口**：macOS 坐标是 AppKit point。共享 UI 原本按 Windows 100% DPI 的 15.5 px 正文设计；第一版 Mac 端口
+  按 HIG 的 13 pt 正文放到 `g_scale = 0.85`（920×600 pt）后仍显偏大，现收紧为 `g_scale = 0.70`（正文 10.85 pt，
+  小字 9.1 pt，标题 16.1 pt），默认窗口内容 **720×480 pt**（整窗 720×508 pt），最小内容 **680×430 pt**
+  （整窗 680×458 pt）：面积只有上一版（920×600）的约 63%，在 1280×800 逻辑屏上整窗约占 36%，菜单栏和 Dock
+  之外余量充足；屏幕更小时按 `NSScreen.visibleFrame` 自动收缩。内容超高时页面纵向滚动。窗口大小/位置用
   `setFrameUsingName` + `setFrameAutosaveName` 记忆（macOS 惯例），恢复的超大/屏外/过小尺寸会被 AppKit 约束回可见区
-  和最小 820×520 pt 内容；关闭 AppKit 的通用状态恢复。Retina 清晰度仍由 ImGui 的 `DisplayFramebufferScale`
+  和最小 680×430 pt 内容；关闭 AppKit 的通用状态恢复。Retina 清晰度仍由 ImGui 的 `DisplayFramebufferScale`
   （= `backingScaleFactor`）自动处理。
-- **应用图标**：`desktop/app/AppIcon.icns` 是唯一图标源文件（`AppIcon.iconset/` 与 `AppIcon-1024.png` 只是生成过程的中间物，
-  不入库也不入包）。`CMakeLists.txt` 把它加进 `MACOSX_BUNDLE_ICON_FILE "AppIcon"` 的 Resources，`Info.plist.in` 设
-  `CFBundleIconFile=AppIcon`。`iconutil -c iconset` 往返解出 10 个 PNG（16–512 的 @1x/@2x，内含 1024×1024 的 `ic12`），
-  Finder/Dock 可取到图标；`NSWorkspace.icon(forFile:)` 渲染出的 32×32 PNG 与 iconset 的 `icon_32x32.png` 完全一致。
+- **应用图标**：产品标志以 `tools/make_icon.py` 为准，Windows `desktop/app/app.ico` 与 Android 启动图标都是
+  **靛蓝（`#3E63DD`）圆角方块 + 三条白色波形竖条**。上一版 Mac 图标误用了“靛蓝圆角方块 + 白色水滴内三条竖条”的预览图，
+  现已按同一标志重新生成 `desktop/app/AppIcon.icns`（105,980 字节；`AppIcon.iconset/`、`AppIcon-1024.png` 只是生成
+  中间物，不入库也不入包）：按 macOS 图标网格取 824×824 圆角瓦片居中于 1024 透明画布、烘焙轻微阴影，16–1024 每个
+  尺寸直接矢量绘制（小尺寸不糊），再经 `iconutil -c icns` 打包。`CMakeLists.txt` 把它加进
+  `MACOSX_BUNDLE_ICON_FILE "AppIcon"` 的 Resources，`Info.plist.in` 设 `CFBundleIconFile=AppIcon`。
+  `iconutil -c iconset` 往返解出 10 个 PNG（16–512 的 @1x/@2x，内含 1024×1024 的 `ic12`）；
+  `NSWorkspace.icon(forFile:)` 渲染出的 32×32 PNG 与 iconset 的 `icon_32x32.png` 逐字节一致。**Finder/IconServices
+  按 `.app` 目录的 mtime 缓存图标**：CMake 重编译只改包内文件、不改 `AudioDrop.app` 目录本身的 mtime，因此
+  `build-macos.sh` 在打包前对暂存的 `AudioDrop.app` 目录执行 `touch`，确保新旧 DMG 挂在同一 `/Volumes/AudioDrop`
+  路径时 Finder/Dock 立即刷新成新图标（本机已实测）。
 - **主菜单**：App 菜单（About AudioDrop、Hide AudioDrop ⌘H、Hide Others ⌥⌘H、Show All、Quit AudioDrop ⌘Q）+
   Window 菜单（Close ⌘W、Minimize ⌘M、Zoom、Bring All to Front）。**故意不建 Edit 菜单**：文本编辑由 ImGui 自己
   处理按键，AppKit 的 `paste:`/`copy:` 等 responder 动作没有实现，放上菜单只会让快捷键“哔”一声。
@@ -183,7 +192,8 @@ chmod +x build-macos.sh
 5. 规范化 bundle 权限（目录 755、普通文件 644、`Contents/MacOS/*` 755）后再
    `codesign --force --deep --sign - --timestamp=none AudioDrop.app`（ad-hoc）——避免共享目录同步或 umask 带来的
    可执行位/权限差异进入签名包。打包 DMG：暂存目录放 `AudioDrop.app` 和
-   `Applications -> /Applications` 符号链接，`hdiutil create -format UDZO`，`hdiutil verify`，复制到
+   `Applications -> /Applications` 符号链接，对暂存 `AudioDrop.app` 目录 `touch` 刷新 mtime（让 Finder/IconServices
+   重新读取新图标，见 2.2），`hdiutil create -format UDZO`，`hdiutil verify`，复制到
    `dist/AudioDrop-macos-<x64|arm64>.dmg` 并打印 SHA-256。
 
 最终 bundle 只有 4 个文件：`Contents/Info.plist`、`Contents/Resources/AppIcon.icns`、`Contents/MacOS/AudioDrop`（6,049,104 字节）
@@ -206,25 +216,27 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
 
 - **构建/依赖**：`./build-macos.sh` 全流程成功（EXIT=0，零编译警告）；`vcpkg_installed` 中静态库 `LC_BUILD_VERSION
   minos 12.0`；`AudioDrop` 仅链接系统框架；`pcm_v2_test: all passed`；DMG `hdiutil verify` 通过（SHA-256
-  `13ef7750c122b96a5d0d99ce89b4231895625f46941fcd4f976e07853cae8ecb`），大小 3,716,864 字节；内含 `AudioDrop.app` 与 `Applications` 链接，挂载/解挂正常。
-- **产物/图标/签名/清理**：bundle 内 `Contents/Resources/AppIcon.icns`（881,997 字节）与 `desktop/app/AppIcon.icns`
-  SHA-256 一致（`a89066b3…2ac0ac9`）；`iconutil -c iconset` 往返解出 10 个 PNG；`NSWorkspace.icon(forFile:)` 渲染结果与
-  `icon_32x32.png` 逐字节一致；`plutil -lint` OK，`CFBundleIconFile=AppIcon`、`CFBundleIdentifier=io.github.sheenling.AudioDrop`、
+  `2347d6c62c0628ff58fb1eac566a9a874af2335d1e51dbc1aad418e8dd15abca`），大小 2,938,387 字节；内含 `AudioDrop.app` 与 `Applications` 链接，挂载/解挂正常。
+- **产物/图标/签名/清理**：bundle 内 `Contents/Resources/AppIcon.icns`（105,980 字节；标志为靛蓝圆角方块 + 三条白色
+  竖条，与 `desktop/app/app.ico` 同一标志）与 `desktop/app/AppIcon.icns` SHA-256 一致（`9ac522ad…77e563`）；
+  `iconutil -c iconset` 往返解出 10 个 PNG；暂存 bundle 与挂载在 `/Volumes/AudioDrop` 的最终 DMG 上
+  `NSWorkspace.icon(forFile:)` 渲染出的 32×32 图标均与 iconset 的 `icon_32x32.png` 逐字节一致（不再命中上一版水滴
+  图标缓存）；`plutil -lint` OK，`CFBundleIconFile=AppIcon`、`CFBundleIdentifier=io.github.sheenling.AudioDrop`、
   `LSMinimumSystemVersion=12.0`、`NSLocalNetworkUsageDescription` 均在；`codesign --verify --deep --strict` 输出
   `valid on disk` + `satisfies its Designated Requirement`；bundle/DMG 无 xattr、无 `._*`/`.DS_Store`/PNG/iconset 残留；
   权限为目录 755、文件 644、可执行文件 755；符号表/字符串里没有 `AUDIODROP_TEST*`、`[TEST]`、`[DBG]` 等测试钩子；
   `file` 为 `Mach-O 64-bit executable x86_64`，`minos 12.0`。
-- **启动/界面**：挂载最终 DMG 直接用干净发布二进制运行（无测试钩子）：默认窗口出现，屏幕实测 CG 窗口 920×628 pt
-  （内容 920×600 pt）；写小尺寸记忆帧（300×300）被约束到最小 820×548 pt（内容 820×520）；写屏外记忆帧（6000,6000）
-  被移回可见区（920×628）；写 900×640 自定义帧按 900×640 恢复并位于可见区。5 个页面 + 错误态在默认 920×600 和最小
-  820×520 下用 OpenGL 后缓冲抓帧逐一检查，与调整前快照对比除“设置”页有意改动的 macOS 登录项说明文案
-  （“只影响本次启动后的行为，不会写入登录项。”）外像素一致；中文、侧栏、按钮、卡片、本机 IP、采集错误长文案不重叠，
-  内容超高时纵向滚动。真实 Mac 的 Metal 路径（layer-backed 自定义视图）已编译，但本机无 Metal 设备，未实跑。
+- **启动/界面**：挂载最终 DMG 直接用干净发布二进制运行（无测试钩子）：默认窗口出现，屏幕实测 CG 窗口 720×508 pt
+  （内容 720×480 pt）；写小尺寸记忆帧（100×100）被约束到最小 680×458 pt（内容 680×430）；写屏外记忆帧（6000,6000）
+  被移回可见区（720×508）。5 个页面 + 错误态在默认 720×480 和最小 680×430 下用本地测试构建（临时钩子，未进入发布包）
+  的 OpenGL 后缓冲抓帧逐一检查：中文、侧栏、按钮、卡片、本机 IP、采集错误长文案不重叠，最小尺寸下页面纵向滚动可达
+  全部控件。真实 Mac 的 Metal 路径（layer-backed 自定义视图）已编译，但本机无 Metal 设备，未实跑。
 - **生命周期/单实例（最终 DMG 干净二进制）**：`auto_start=1` 且 TCC 为拒绝状态时日志出现
   `screencapturekit shareable content failed: 用户拒绝了应用程序、窗口、显示器捕捉的TCC` 与采集失败指引，进程保持存活；
-  TCP 42760/42761/42762 与 UDP 42760/42762 均在监听。第一份从挂载 DMG 运行、第二份从另一路径（本地构建的
-  `AudioDrop.app`）启动：第二份 0.26 s 内以 0 退出、stdout/stderr 均为空、`audiodrop.log` 哈希与行数不变，第一份继续存活并
-  保持监听。向第一份发 SIGTERM：进程退出，日志追加 `server stopped`，TCP/UDP 监听全部关闭，`settings.ini` 完整写回。
+  TCP 42760/42761/42762 与 UDP 42760/42762 均在监听（上一版干净二进制实测，本轮这些代码路径未改）。第二轮最终 DMG
+  复测：第一份从挂载 DMG 运行、第二份从另一路径（本地构建的 `AudioDrop.app`）启动，第二份 0.56 s 内以 0 退出、
+  stdout/stderr 均为空、`audiodrop.log` 哈希不变，第一份继续存活并保持置前可见窗口；向第一份发 SIGTERM 退出 0、
+  stdout/stderr 为空、`settings.ini` 与窗口帧完整写回。
 - **生命周期（本地带临时钩子的测试构建，钩子未进入发布包，核心代码与发布版相同）**：
   `close_to_tray=1` 时 `performClose:` 只隐藏窗口（`visible=0`、进程继续），reopen 后 `visible=1`；
   `[NSApp hide:]` 隐藏应用后 reopen 恢复 `hidden=0`、`visible=1`、`active=1`、`key=1`；隐藏第一实例后用 LaunchServices
@@ -232,7 +244,9 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
   `[NSApp terminate:nil]` 进入 `applicationShouldTerminate:`，同步执行终止 handler，写出完整 `settings.ini`、退出 0、
   42760/42761 监听关闭，日志有 `server stopped`；SIGTERM/SIGINT 优雅退出 0。
 - **本轮审计修复（真机路径审计确认的问题）**：
-  1. 应用图标缺失/空白：补齐 `AppIcon.icns` 并接进 CMake 与 `Info.plist`（见 2.2），验证 Finder/NSWorkspace 可取到。
+  1. 应用图标缺失/空白：补齐 `AppIcon.icns` 并接进 CMake 与 `Info.plist`（见 2.2），验证 Finder/NSWorkspace 可取到；
+     随后按反馈把误用的水滴图标换成与 Windows/Android 相同的三条波形竖条标志，并在打包时 `touch` `.app` 目录刷新
+     Finder/IconServices 缓存。
   2. Cmd+Q 退出挂死：放弃 `NSTerminateLater` + 嵌套循环等待的方案，改为 `applicationShouldTerminate:` 内同步执行
      终止 handler 后返回 `NSTerminateNow`（见 2.2），同时保留窗口关闭退出与信号路径回 `main()` 全量清理。
   3. 第二实例启动把运行中实例的日志截断、且 `activateWithOptions:`（`NSApplicationActivateAllWindows`）无法把
@@ -243,6 +257,8 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
   6. `Info.plist.in` 补 `NSLocalNetworkUsageDescription`；主菜单只保留 App 与 Window 菜单，移除会“哔”的 Edit 菜单；
      Metal 视图改为 `makeBackingLayer` 的 layer-backed 自定义视图以兼容 ImGui 的 `KeyEventResponder` 子视图；
      强制 Aqua 外观；窗口不可见/被遮挡时暂停渲染。
+  7. 界面仍偏大、图标用错（第二轮反馈）：`g_scale` 0.85→0.70、默认窗口 920×600→720×480 pt、最小 820×520→680×430 pt；
+     `AppIcon.icns` 按产品标志重新生成；`build-macos.sh` 打包前 `touch` 暂存 `AudioDrop.app` 以刷新图标缓存（见 2.2、第 3 节）。
 - **上一轮复检修复（保留）**：`build-macos.sh` 在 bash 3.2 + `set -u` 且找不到 ninja 时空数组展开报 `unbound variable`
   （改为安全展开 `${GEN_ARGS[@]+"${GEN_ARGS[@]}"}`）；`main.cpp` 5 处 `TextWrapped(T(...))` 非字面量格式串的
   `-Wformat-security` 警告（改为 `TextWrapped("%s", T(...))`）；SCK 停止 2 s 超时后 delegate 可能提前释放
@@ -263,7 +279,7 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
 1. **安装/启动**：打开 `dist/AudioDrop-macos-x64.dmg`，把 `AudioDrop.app` 拖入 Applications（没有管理员密码时可直接从
    DMG 或桌面运行）。若 DMG 来自网络下载而被 Gatekeeper 拦截（macOS 15+ 没有右键直接打开，需「系统设置 → 隐私与
    安全性 → 仍要打开」，或 `xattr -dr com.apple.quarantine /Applications/AudioDrop.app`）。窗口出现（默认内容
-   920×600 pt，可缩到 820×520 pt），Dock/Finder 显示 AudioDrop 图标，中文正常，状态页/发送/链路/接收/设置可切换，
+   720×480 pt，可缩到 680×430 pt），Dock/Finder 显示 AudioDrop 图标（靛蓝圆角方块 + 三条白色竖条），中文正常，状态页/发送/链路/接收/设置可切换，
    菜单栏有 AudioDrop 与 Window 菜单（⌘Q 退出、⌘W 关窗、⌘M 最小化）。Apple Silicon 机器请用原生 arm64 包；跑 x64 包需 Rosetta 2。
 2. **麦克风源**：发送页选“电脑输入 · 麦克风”，启动服务 → 系统弹“允许访问麦克风”→ 点允许。手机连同一 Wi-Fi 填
    `Mac IP:42730`，手机“外放”应能听到 Mac 麦克风。日志应有 `microphone capture started`、`capture started`。
@@ -303,16 +319,16 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
   SCK 停止回调强引用会话防超时后提前释放；麦克风 `MaximumFramesPerSlice` 失败记警告；麦克风实时回调缓冲区在 `start()`
   预分配（`kMaxSliceFrames = 8192`）、请求 `MaximumFramesPerSlice`、回调内不再堆分配，超限走 `fail()`。
 - `desktop/core/src/macos/render_manager_impl.hpp` / `.mm` — 上行播放（AUHAL 输出 + 环形缓冲 + soxr）
-- `desktop/app/src/macos_shell.h` / `.mm` — Cocoa 窗口（默认 920×600 pt 内容、最小 820×520、按屏幕可见区钳制、窗口位置/大小记忆）、
+- `desktop/app/src/macos_shell.h` / `.mm` — Cocoa 窗口（默认 720×480 pt 内容、最小 680×430、按屏幕可见区钳制、窗口位置/大小记忆）、
   App/Window 主菜单、layer-backed Metal 视图（`makeBackingLayer` → `CAMetalLayer`，sRGB/contentsScale/displaySyncEnabled、
   `convertSizeToBacking` drawable 尺寸）、无 Metal 时的 OpenGL 3.2 Core 回退视图（垂直同步间隔 1）、遮挡休眠、Aqua 外观、
   `set_termination_handler()` + 同步终止处理、信号优雅退出、reopen 唤回隐藏/最小化窗口、LaunchServices 单实例交接
   （`handoff_to_running_instance()`）、事件泵、字体/路径/打开链接等系统服务
-- `desktop/app/AppIcon.icns` — 应用图标（881,997 字节，`ic12`，10 个尺寸表示）
+- `desktop/app/AppIcon.icns` — 应用图标（105,980 字节，`ic12`，10 个尺寸表示；靛蓝圆角方块 + 三条白色波形竖条，与 Windows/Android 标志一致）
 - `desktop/app/Info.plist.in` — bundle 信息、图标键、最低系统 12.0 与权限用途说明（麦克风 / 屏幕与系统音频录制 /
   系统音频采集 / 本地网络）
-- `desktop/build-macos.sh` — Mac 一键构建脚本（部署目标 12.0、签名前规范化 bundle 权限、ad-hoc 签名、输出
-  `dist/AudioDrop-macos-<arch>.dmg`；共享目录自动同步到本机工作目录）
+- `desktop/build-macos.sh` — Mac 一键构建脚本（部署目标 12.0、签名前规范化 bundle 权限、ad-hoc 签名、打包前
+  `touch` 暂存 `AudioDrop.app` 刷新图标缓存、输出 `dist/AudioDrop-macos-<arch>.dmg`；共享目录自动同步到本机工作目录）
 - `docs/16-macos-port.md` — 本文
 
 修改（保持 Windows 路径不变）：
@@ -321,7 +337,7 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
 - `desktop/core/src/audio_manager.hpp`、`render_manager.cpp` — `__APPLE__` 下包含 macos 实现头。
 - `desktop/core/src/network_manager.cpp` — `ifaddrs` 地址枚举与相关头文件扩到 `__APPLE__`。
 - `desktop/app/src/main.cpp` — Win32/DX11/托盘/路径/字体/文案按平台分支；新增 macOS `main()`（共享 `draw_ui()`，
-  Mac 端 `g_scale = 0.85`、窗口 920×600 pt、最小 820×520 pt，`--page` 在 `load_config()` 之后解析）；启动时先
+  Mac 端 `g_scale = 0.70`、窗口 720×480 pt、最小 680×430 pt，`--page` 在 `load_config()` 之后解析）；启动时先
   `handoff_to_running_instance()` 再开日志/读配置，注册终止 handler；5 处 `TextWrapped(T(...))` 改为
   `TextWrapped("%s", T(...))` 消除 `-Wformat-security` 警告。
 - `desktop/app/CMakeLists.txt` — `APPLE` 分支：OBJCXX、`.mm` 源、`-fobjc-arc`、框架链接（含 OpenGL）、`GL_SILENCE_DEPRECATION`、
