@@ -2172,7 +2172,11 @@ static void page_settings()
     ImGui::SetNextItemWidth(colw);
     const char* lang_items[] = { "简体中文", "English" };
     if (ImGui::Combo("##lang", &g_set.lang, lang_items, 2)) {
+#ifdef __APPLE__
+        // The macOS menu bar is built natively and carries its own language; Windows has no such
+        // menu (platform_mac is only declared on Apple platforms, so this call must stay guarded).
         platform_mac::set_menu_language(g_set.lang == 1);
+#endif
         save_config();
     }
     ImGui::Dummy(ImVec2(0, 12 * g_scale));

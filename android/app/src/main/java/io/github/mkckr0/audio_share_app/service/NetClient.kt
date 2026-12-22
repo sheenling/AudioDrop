@@ -75,6 +75,19 @@ class NetClient(val context: Context) {
     private var _scope: CoroutineScope? = null
     private val scope: CoroutineScope get() = _scope!!
 
+    /**
+     * Attempt generation. Bumped by every connect() and by stop(); an attempt remembers the value
+     * it started with. Its late cleanup (cancelled connect, timeout, handshake failure, receiver
+     * error) compares that value and becomes a no-op once stale — cleanups used to clear and close
+     * whatever _selectorManager/_scope/_tcpSocket/_callback held at that moment, so a cancelled
+     * attempt unwinding on IO right after stop() killed the fresh attempt a quick pause→play or a
+     * retry had just started (no error delivered either, because _callback had been nulled):
+     * the UI stayed on "connecting" until the user tried again.
+     */
+    private val _attemptGen = java.util.concurrent.atomic.AtomicInteger(0)
+
+    private fun isCurrentAttempt(gen: Int): Boolean = _attemptGen.get() == gen
+
     private var _selectorManager: SelectorManager? = null
     private val selectorManager get() = _selectorManager!!
     private var _tcpSocket: Socket? = null
@@ -335,8 +348,10 @@ class NetClient(val context: Context) {
         onReady: (() -> Unit)? = null,
     ) {
         Log.d(tag, "$host:$port playback=$withPlayback")
-        _scope = defaultScope()
-        scope.launch {
+        val gen = _attemptGen.incrementAndGet()
+        val attemptScope = defaultScope()
+        _scope = attemptScope
+        attemptScope.launch {
             _callback = callback
 
             if (_selectorManager != null) {
@@ -349,37 +364,43 @@ class NetClient(val context: Context) {
             }
             _selectorManager = SelectorManager(Dispatchers.IO)
 
-            try {
-                _tcpSocket = withTimeout(3.seconds) {
+            val socket = try {
+                withTimeout(3.seconds) {
                     aSocket(selectorManager).tcp().connect(host, port)
                 }
-                _connectedHost = host
             } catch (e: TimeoutCancellationException) {
                 if (isActive) {
-                    failConnect(callback, ready, context.getString(R.string.label_timeout), e)
+                    failConnect(gen, callback, ready, context.getString(R.string.label_timeout), e)
                 } else {
-                    abortConnect(ready, e)
+                    abortConnect(gen, ready, e)
                 }
                 return@launch
             } catch (e: UnresolvedAddressException) {
                 if (isActive) {
-                    failConnect(callback, ready, context.getString(R.string.label_unresolved_address), e)
+                    failConnect(gen, callback, ready, context.getString(R.string.label_unresolved_address), e)
                 } else {
-                    abortConnect(ready, e)
+                    abortConnect(gen, ready, e)
                 }
                 return@launch
             } catch (e: CancellationException) {
                 // stop() cancelled this attempt (user disconnected): cleanup only, no error callback.
-                abortConnect(ready, e)
+                abortConnect(gen, ready, e)
                 return@launch
             } catch (e: Throwable) {
                 if (isActive) {
-                    failConnect(callback, ready, e.message ?: e.javaClass.simpleName, e)
+                    failConnect(gen, callback, ready, e.message ?: e.javaClass.simpleName, e)
                 } else {
-                    abortConnect(ready, e)
+                    abortConnect(gen, ready, e)
                 }
                 return@launch
             }
+            if (!isCurrentAttempt(gen)) {
+                // stop() ran while connect() was completing: this socket belongs to nobody.
+                runCatching { socket.close() }
+                return@launch
+            }
+            _tcpSocket = socket
+            _connectedHost = host
             _callback?.launch {
                 log("TCP connected")
             }
@@ -394,14 +415,14 @@ class NetClient(val context: Context) {
             var negotiatedFormat: AudioFormat? = null
             var isV2 = false
             if (!writeControl { it.writeCMD(CMD.CMD_GET_FORMAT_V2) }) {
-                failHandshake(context.getString(R.string.label_link_broken))
+                failHandshake(gen, context.getString(R.string.label_link_broken))
                 return@launch
             }
             var cmd = tcpReadChannel.readCMD()
             if (cmd == CMD.CMD_GET_FORMAT_V2) {
                 val fmt = tcpReadChannel.readAudioFormat()
                 if (fmt == null || fmt.protoVersion < 2) {
-                    failHandshake("malformed v2 audio format")
+                    failHandshake(gen, "malformed v2 audio format")
                     return@launch
                 }
                 var caps = Caps.PCM or Caps.TCP_DOWNLINK or Caps.STATS or Caps.FEC
@@ -409,23 +430,23 @@ class NetClient(val context: Context) {
                     caps = caps or Caps.OPUS_DECODE or Caps.OPUS_ENCODE
                 }
                 if (!writeControl { it.writeCMDWithCaps(CMD.CMD_CLIENT_CAPS, caps) }) {
-                    failHandshake(context.getString(R.string.label_link_broken))
+                    failHandshake(gen, context.getString(R.string.label_link_broken))
                     return@launch
                 }
                 val cmd2 = tcpReadChannel.readCMD()
                 if (cmd2 == CMD.CMD_ERROR) {
                     val reason = runCatching { tcpReadChannel.readIntLE() }.getOrDefault(0)
                     Log.w(tag, "PC refused CLIENT_CAPS reason=$reason")
-                    failHandshake(context.getString(R.string.label_format_not_ready))
+                    failHandshake(gen, context.getString(R.string.label_format_not_ready))
                     return@launch
                 }
                 if (cmd2 != CMD.CMD_CLIENT_CAPS) {
-                    failHandshake("unexpected cmd $cmd2 during CLIENT_CAPS")
+                    failHandshake(gen, "unexpected cmd $cmd2 during CLIENT_CAPS")
                     return@launch
                 }
                 val finalFmt = tcpReadChannel.readAudioFormat()
                 if (finalFmt == null) {
-                    failHandshake("malformed v2 final format")
+                    failHandshake(gen, "malformed v2 final format")
                     return@launch
                 }
                 negotiatedFormat = finalFmt
@@ -437,7 +458,7 @@ class NetClient(val context: Context) {
                     // Old PC: unknown command, keep the connection and use v1 CMD_GET_FORMAT.
                     _v2Format = null
                     if (!writeControl { it.writeCMD(CMD.CMD_GET_FORMAT) }) {
-                        failHandshake(context.getString(R.string.label_link_broken))
+                        failHandshake(gen, context.getString(R.string.label_link_broken))
                         return@launch
                     }
                     cmd = tcpReadChannel.readCMD()
@@ -447,16 +468,16 @@ class NetClient(val context: Context) {
                         _callback?.launch {
                             log(context.getString(R.string.label_format_not_ready))
                         }?.join()
-                        failHandshake(context.getString(R.string.label_format_not_ready))
+                        failHandshake(gen, context.getString(R.string.label_format_not_ready))
                         return@launch
                     }
                     if (cmd != CMD.CMD_GET_FORMAT) {
-                        failHandshake("unexpected cmd $cmd during GET_FORMAT")
+                        failHandshake(gen, "unexpected cmd $cmd during GET_FORMAT")
                         return@launch
                     }
                     val fmt = tcpReadChannel.readAudioFormat()
                     if (fmt == null) {
-                        failHandshake("malformed audio format")
+                        failHandshake(gen, "malformed audio format")
                         return@launch
                     }
                     negotiatedFormat = fmt
@@ -466,27 +487,28 @@ class NetClient(val context: Context) {
                     _callback?.launch {
                         log(context.getString(R.string.label_format_not_ready))
                     }?.join()
-                    failHandshake(context.getString(R.string.label_format_not_ready))
+                    failHandshake(gen, context.getString(R.string.label_format_not_ready))
                     return@launch
                 } else {
-                    failHandshake("PC error reason=$reason during GET_FORMAT_V2")
+                    failHandshake(gen, "PC error reason=$reason during GET_FORMAT_V2")
                     return@launch
                 }
             } else {
-                failHandshake("unexpected cmd $cmd during GET_FORMAT_V2")
+                failHandshake(gen, "unexpected cmd $cmd during GET_FORMAT_V2")
                 return@launch
             }
             val audioFormat = negotiatedFormat
             if (audioFormat == null) {
-                failHandshake("malformed audio format")
+                failHandshake(gen, "malformed audio format")
                 return@launch
             }
             if (!withPlayback) {
                 // Control-only (uplink send lane): v2 format/caps already negotiated above; do not
                 // create an AudioTrack or start playback, only answer uplink requests.
+                if (!isCurrentAttempt(gen)) return@launch
                 _ready = true
                 ready?.complete(Unit)
-                launchControlReader(tcpReadChannel)
+                launchControlReader(tcpReadChannel, attemptScope)
                 return@launch
             }
             _callback?.launch {
@@ -498,7 +520,7 @@ class NetClient(val context: Context) {
             if (_callback?.formatAccepted == false) {
                 Log.w(tag, "format not accepted; not starting playback")
                 _v2Format = null
-                failHandshake(context.getString(R.string.label_unsupported_format))
+                failHandshake(gen, context.getString(R.string.label_unsupported_format))
                 return@launch
             }
 
@@ -508,17 +530,17 @@ class NetClient(val context: Context) {
 
             // start play
             if (!writeControl { it.writeCMD(CMD.CMD_START_PLAY) }) {
-                failHandshake(context.getString(R.string.label_link_broken))
+                failHandshake(gen, context.getString(R.string.label_link_broken))
                 return@launch
             }
             cmd = tcpReadChannel.readCMD()
             if (cmd != CMD.CMD_START_PLAY) {
-                failHandshake("PC did not acknowledge START_PLAY")
+                failHandshake(gen, "PC did not acknowledge START_PLAY")
                 return@launch
             }
             val id = tcpReadChannel.readIntLE()
             if (id <= 0) {
-                failHandshake("PC returned playback id $id")
+                failHandshake(gen, "PC returned playback id $id")
                 return@launch
             }
 
@@ -529,6 +551,9 @@ class NetClient(val context: Context) {
             writeControl {
                 it.writeCMD(if (_wantedReceiving) CMD.CMD_PLAY else CMD.CMD_PAUSE)
             }
+            // A writeControl cancelled by stop() reports false instead of throwing, so the
+            // coroutine can reach this point after the attempt was already superseded.
+            if (!isCurrentAttempt(gen)) return@launch
 
             _callback?.launch {
                 onPlaybackStarted()
@@ -540,7 +565,7 @@ class NetClient(val context: Context) {
             val localInet = (tcpSocket.localAddress.toJavaAddress() as? java.net.InetSocketAddress)?.address
 
             // heartbeat loop
-            scope.launch {
+            attemptScope.launch {
                 _heartbeatLastTick = TimeSource.Monotonic.markNow()
                 while (true) {
                     Log.d(tag, "check heartbeat")
@@ -550,9 +575,10 @@ class NetClient(val context: Context) {
                     delay(3.seconds)
                 }
             }
-            launchControlReader(tcpReadChannel)
+            launchControlReader(tcpReadChannel, attemptScope)
             // Handshake complete and control reader running: the control channel (and therefore
             // the uplink borrow) can be used from here on.
+            if (!isCurrentAttempt(gen)) return@launch
             _ready = true
             runCatching { onReady?.invoke() }
 
@@ -574,18 +600,26 @@ class NetClient(val context: Context) {
                         useTcp = useTcpDownlink,
                         bindAddress = localInet?.hostAddress,
                         onFrame = { payload, offset, length, header ->
-                            _callback?.onReceiveV2Frame(payload, offset, length, header)
+                            // A receiver whose attempt was stopped or replaced must not feed the
+                            // next session's jitter buffer.
+                            if (isCurrentAttempt(gen)) {
+                                _callback?.onReceiveV2Frame(payload, offset, length, header)
+                            }
                         },
                         onError = { message ->
                             Log.w(tag, "v2 receiver error: $message")
                             val cb = _callback
-                            if (cb != null) {
+                            if (cb != null && isCurrentAttempt(gen)) {
                                 CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                                     runCatching { cb.onError("downlink: $message", null) }
                                 }
                             }
                         },
                     )
+                    if (!isCurrentAttempt(gen)) {
+                        receiver.stop()
+                        return@launch
+                    }
                     _mediaReceiver = receiver
                     receiver.start()
                 } else {
@@ -594,14 +628,20 @@ class NetClient(val context: Context) {
                 return@launch
             }
 
-            _udpSocket = bindDownlinkUdp(localInet)
+            if (!isCurrentAttempt(gen)) return@launch
+            val udp = bindDownlinkUdp(localInet)
+            if (!isCurrentAttempt(gen)) {
+                runCatching { udp.close() }
+                return@launch
+            }
+            _udpSocket = udp
 
             // v1 audio data read loop
             //
             // Runs on the dedicated high-priority thread (see audioDispatcher): every step here is
             // audio hot path — receive, copy, `AudioTrack.write`. On the shared IO pool, DataStore or
             // uplink sends preempt it, and a few ms of write delay is an audible click.
-            scope.launch(audioDispatcher) {
+            attemptScope.launch(audioDispatcher) {
                 // The registration datagram must be re-sent: the PC marks "this UDP source address" as
                 // our peer only upon receiving the first 4-byte datagram. Sent once and lost on Wi-Fi
                 // (or dropped before the PC built the peer), there is silence forever with no error —
@@ -740,8 +780,9 @@ class NetClient(val context: Context) {
      */
     private fun launchControlReader(
         tcpReadChannel: io.ktor.utils.io.ByteReadChannel,
+        owner: CoroutineScope,
     ) {
-        scope.launch {
+        owner.launch {
             while (true) {
                 // null = unknown command byte (newer version on the other end, or a desynced
                 // stream). Reading on by lengths only drifts further; disconnect and let the upper
@@ -792,7 +833,9 @@ class NetClient(val context: Context) {
      * A connect attempt that failed leaves a live selector thread and an io scope behind. Without
      * this, every retry (the uplink opens its own client each time) leaks one.
      */
-    private fun releaseHalfOpen() {
+    private fun releaseHalfOpen(gen: Int) {
+        // A superseded attempt must not touch the state a newer attempt now owns.
+        if (!isCurrentAttempt(gen)) return
         _ready = false
         runCatching { _selectorManager?.close() }
         _selectorManager = null
@@ -811,20 +854,26 @@ class NetClient(val context: Context) {
      * be swallowed as a secondary failure — the UI stayed on "connecting" forever and
      * auto-reconnect never retried after a failed attempt.
      */
-    private fun failConnect(callback: Callback, ready: CompletableDeferred<Unit>?, reason: String, cause: Throwable?) {
+    private fun failConnect(gen: Int, callback: Callback, ready: CompletableDeferred<Unit>?, reason: String, cause: Throwable?) {
         val readyCause = when (cause) {
             null -> Exception(reason)
             is Exception -> cause
             else -> Exception(cause.message ?: cause.javaClass.simpleName)
         }
-        abortConnect(ready, readyCause)
+        if (!isCurrentAttempt(gen)) {
+            // The attempt was stopped or replaced before it failed: only unblock a caller that
+            // may still be awaiting `ready`; never report an error for a connection nobody wants.
+            ready?.completeExceptionally(readyCause)
+            return
+        }
+        abortConnect(gen, ready, readyCause)
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             runCatching { callback.onError(reason, cause) }
         }
     }
 
-    private fun abortConnect(ready: CompletableDeferred<Unit>?, cause: Throwable) {
-        releaseHalfOpen()
+    private fun abortConnect(gen: Int, ready: CompletableDeferred<Unit>?, cause: Throwable) {
+        releaseHalfOpen(gen)
         ready?.completeExceptionally(cause)
     }
 
@@ -834,7 +883,11 @@ class NetClient(val context: Context) {
      * reconnect. Routing through onError takes the same path as a disconnect (auto-reconnect plus a
      * readable reason), so the user at least learns what happened.
      */
-    private fun failHandshake(reason: String) {
+    private fun failHandshake(gen: Int, reason: String) {
+        if (!isCurrentAttempt(gen)) {
+            Log.d(tag, "ignoring handshake failure of a superseded attempt: $reason")
+            return
+        }
         Log.w(tag, "handshake failed: $reason")
         val callback = _callback
         // stop() cancels the callback's own scope, so callback.launch would be cancelled before
@@ -847,6 +900,9 @@ class NetClient(val context: Context) {
 
     fun stop() {
         Log.d(tag, "stop")
+        // Invalidate the current attempt first: any cleanup it still runs on IO (cancelled connect
+        // or a late handshake failure) sees a stale generation and leaves the next attempt alone.
+        _attemptGen.incrementAndGet()
         _ready = false
         // Cancelling a pending request wakes its waiter with a CancellationException instead of
         // leaving startUplink() hanging on a connection that no longer exists.

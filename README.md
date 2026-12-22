@@ -22,9 +22,15 @@ Version 0.2.0 adds the **PCM v2** wire protocol (14-byte frame header, per-frame
 sequence/timestamp, jitter buffer, packet-loss concealment, closed-loop
 clock-drift correction) as the default, plus an optional **Opus** codec (10 ms
 frames, VBR ~160 kbps stereo) selected on the PC. Legacy 0.1.1 peers keep
-working through the v1 handshake fallback. The current macOS DMG is version
-0.2.1 (desktop sources bumped to 0.2.1 on 2026-12-22); the Windows installer and
-both APKs are the unchanged 0.2.0 artifacts.
+working through the v1 handshake fallback. All four downloads are version
+0.2.1 (2026-12-22) — the Windows installer, the macOS DMG and both APKs were
+rebuilt from the same source tree; 0.2.1 keeps the same wire protocol and the
+0.2.0 build stays the last one tested on a phone. The 0.2.1 fixes are: a
+Windows compile error (the language selector called a macOS-only function
+outside its platform guard), an Android reconnect race that could leave the app
+stuck on "连接中" with no error after a quick stop → start or an automatic
+retry, and the PC uplink jitter buffer now restarting cleanly on the phone's
+first-frame reset flag when a restarted send lane reuses its PC-side id.
 
 ## Features
 
@@ -54,10 +60,10 @@ both APKs are the unchanged 0.2.0 artifacts.
 
 | File | For |
 |---|---|
-| `AudioDrop-x64.exe` | Windows 10/11 installer — choose the folder, shortcuts, optional launch |
+| `AudioDrop-x64.exe` | Windows 10/11 installer — choose the folder, shortcuts, optional launch (version 0.2.1) |
 | `AudioDrop-macos-x64.dmg` | Intel Macs, macOS 12.0+ — version 0.2.1; drag `AudioDrop.app` to Applications; ad-hoc signed (not notarized) |
-| `AudioDrop-arm64.apk` | most phones (arm64-v8a) |
-| `AudioDrop-arm32.apk` | older 32-bit phones (armeabi-v7a) |
+| `AudioDrop-arm64.apk` | most phones (arm64-v8a) — version 0.2.1 (3018) |
+| `AudioDrop-arm32.apk` | older 32-bit phones (armeabi-v7a) — version 0.2.1 (3018) |
 
 All four are attached to [Releases](https://github.com/sheenling/AudioDrop/releases).
 

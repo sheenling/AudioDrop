@@ -18,8 +18,8 @@
 > Windows 侧回归（2026-12-19）：共享核心改造 + `main.cpp` 平台分支后，已用 `desktop/build.ps1` 全量重建
 > `audiodrop.exe` 并通过 `pcm_v2_test`（`all passed`）；`desktop/vcpkg.json` 未改动，Windows 依赖清单不变。
 > 2026-12-21 与 2026-12-22 的 macOS 审计修复改了 Apple 分支、macOS 资源，以及共享核心（`pcm_v2`、`network_manager`）
-> 中不改变协议与平台接口的健壮性修复；本轮没有重建 Windows/Android 产物，`dist/` 里的 Windows exe 与两个 APK 未改动
-> （SHA-256 与改动前一致，见 4.1）。
+> 中不改变协议与平台接口的健壮性修复。2026-12-22 的统一 0.2.1 重建把 Windows 产物（`audiodrop.exe` / 安装包）与 Android
+> APK 也更新为 0.2.1（见 `docs/13-android-version-matrix.md` §0 第八轮），协议与 macOS 包行为未变。
 
 ## 1. 目标
 

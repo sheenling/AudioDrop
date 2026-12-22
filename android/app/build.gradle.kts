@@ -36,8 +36,8 @@ android {
         // Shizuku's api aar declares minSdk 24; injection itself needs Android 12 (see InjectRuntime).
         minSdk = 24
         targetSdk = 35
-        versionCode = 3017
-        versionName = "0.2.0"
+        versionCode = 3018
+        versionName = "0.2.1"
         base.archivesName = "${rootProject.name}-$versionName"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

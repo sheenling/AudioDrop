@@ -1357,6 +1357,14 @@ void network_manager::feed_uplink(int id, const uint8_t* data, size_t bytes)
             spdlog::trace("uplink v2 malformed frame id:{} len:{}", id, bytes);
             return;
         }
+        if (h.flags & pcm_v2::kFlagReset) {
+            // The phone marks the first frame of every new uplink stream (fresh sequence numbering
+            // from 0). A restarted lane can reuse the id it already had on the PC, so an existing
+            // jitter buffer may still be anchored to the previous, much higher sequence: without
+            // this reset the new stream is rejected as "late" for a few frames before the
+            // empty-buffer re-anchor in uplink_jitter::push catches up.
+            up->jitter->reset();
+        }
         const uint8_t* payload = data + pcm_v2::kHeaderSize;
         const size_t payload_len = h.payload_len;
         const size_t expected = (size_t)up->frame_samples * up->channels * 2;
