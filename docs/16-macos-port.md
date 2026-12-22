@@ -1,10 +1,10 @@
 # 16 · macOS 桌面端（Mac ↔ Android）
 
 > 状态：**macOS 移植已在 Intel Mac 上编译、单测、多轮审计修复与界面/启动实测通过**（2026-12-21 至 2026-12-22，macOS 15.8.1 x86_64，
-> VMware 虚拟机；最后一轮按反馈把界面字号调大到 0.84×——正文 13.02 pt、标题 19.32 pt，默认窗口保持 720×480 pt——并做了
+> VMware 虚拟机；版本 **0.2.1**，最后一轮按反馈把界面字号调大到 0.84×——正文 13.02 pt、标题 19.32 pt，默认窗口保持 720×480 pt——并做了
 > 一轮覆盖界面、生命周期、实时音频线程、网络与打包的全面检查与修复）。
-> 产物：`dist/AudioDrop-macos-x64.dmg`（2,945,595 字节，SHA-256
-> `0fa8d216336b776fea68f565683b19f90d815332c8983cbd9f536073951330b7`；`AudioDrop.app` + Applications 快捷方式，
+> 产物：`dist/AudioDrop-macos-x64.dmg`（2,945,627 字节，SHA-256
+> `6b4400083412cde8911e827831a7aec14ce768db952d29cc72891d6528195723`；`AudioDrop.app` + Applications 快捷方式，
 > 内置 `Contents/Resources/AppIcon.icns` 应用图标），ad-hoc 签名，最低 macOS 12.0，依赖库也按 12.0 构建。
 > **部署目标为 macOS 12.0 及以上；运行时只在 macOS 15.8.1 上实测过**（macOS 12–14 与 26+ 未实跑，依据见 2.4）。
 > 构建命令仍是 `desktop/build-macos.sh`（自动装依赖、构建、跑单测、规范化权限、签名、打包并做产物自检）。首次运行需手动允许
@@ -27,7 +27,7 @@
   （上行两路），复用同一套协议（PCM v2 / Opus / v1 回退）与 `desktop/core` 里的传输、抖动缓冲、Opus、pcm_v2 framer。
 - 对 Android APK **零改动**：手机端连的还是同一个 TCP/UDP 端口组（`port`、`port+1`、`port+2`），
   握手、`cmd_get_format_v2`、`cmd_uplink_start` 等完全一致。
-- 版本：桌面 `0.2.0`，`Info.plist` 最低系统 **macOS 12.0**（Monterey），二进制 `LC_BUILD_VERSION minos 12.0`；`build-macos.sh` 按主机架构出包（Intel 为 `x64`，Apple Silicon 为 `arm64`）。本次在 Intel Mac 上只构建了 `x64` 包，`arm64` 包需在 Apple Silicon Mac 上执行同一脚本。最低系统 12.0 的可行性依据见 2.4。
+- 版本：桌面 `0.2.1`，`Info.plist` 最低系统 **macOS 12.0**（Monterey），二进制 `LC_BUILD_VERSION minos 12.0`；`build-macos.sh` 按主机架构出包（Intel 为 `x64`，Apple Silicon 为 `arm64`）。本次在 Intel Mac 上只构建了 `x64` 包，`arm64` 包需在 Apple Silicon Mac 上执行同一脚本。最低系统 12.0 的可行性依据见 2.4。
 - 支持范围：**部署目标 macOS 12.0 及以上**（覆盖 macOS 12–15 与 26 及后续版本）；**本机只在 macOS 15.8.1 上实跑过**，macOS 12–14、26+ 未实跑，兼容性分析见 2.4。
 
 ## 2. 平台实现对照
@@ -163,7 +163,7 @@
   reopen 请求——隐藏到后台的窗口会重新显示并置前——然后返回 0 退出。`flock` 让**同时启动两份**也不会互相看到对方后双双退出；
   `init()` 里不再重复扫描，锁文件无法创建时才退回旧的按 bundle id 扫描并交接。检查放在 `[NSApplication sharedApplication]`
   之前，所以第二个进程不会注册自己的 Dock 图标；因为没碰日志，运行实例的 `audiodrop.log` 不会被截断。
-  实测（最终 DMG 干净二进制，第一份从挂载 DMG 运行）：直接起第二份二进制 0.058 s 内退出 0、stdout/stderr 为空、日志哈希不变、
+  实测（最终 DMG 干净二进制，第一份从挂载 DMG 运行）：直接起第二份二进制 0.24 s 内退出 0、stdout/stderr 为空、日志哈希不变、
   第一份继续存活监听；`open -n /Volumes/AudioDrop/AudioDrop.app` 启动第二份同样只剩一个进程、窗口仍在屏、日志哈希不变。
 
 ### 2.3 渲染回退与虚拟机实测
@@ -263,13 +263,13 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
   单声道/6 声道、96k→48k、100 ms 大块 push、16-bit 大块 carry 用例）；`codesign --verify --deep --strict` 为
   `valid on disk` + `satisfies its Designated Requirement`；`plutil -lint` OK；`minos 12.0`、`sdk 15.5`、无 Homebrew
   动态库；DMG `hdiutil verify` 校验 VALID（SHA-256
-  `0fa8d216336b776fea68f565683b19f90d815332c8983cbd9f536073951330b7`），大小 2,945,595 字节；内含 `AudioDrop.app` 与
+  `6b4400083412cde8911e827831a7aec14ce768db952d29cc72891d6528195723`），大小 2,945,627 字节；内含 `AudioDrop.app` 与
   `Applications` 链接，挂载在 `/Volumes/AudioDrop` 正常。
 - **产物/图标/签名/清理**：bundle 内 `Contents/Resources/AppIcon.icns`（105,980 字节；标志为靛蓝圆角方块 + 三条白色
   竖条，与 `desktop/app/app.ico` 同一标志）与 `desktop/app/AppIcon.icns` SHA-256 一致（`9ac522ad…77e563`）；
-  `iconutil -c iconset` 往返解出 10 个 PNG；`plutil -lint` OK，`CFBundleShortVersionString=0.2.0`、
+  `iconutil -c iconset` 往返解出 10 个 PNG；`plutil -lint` OK，`CFBundleShortVersionString=0.2.1`、
   `CFBundleIdentifier=io.github.sheenling.AudioDrop`、`CFBundleIconFile=AppIcon`、`LSMinimumSystemVersion=12.0`、
-  `NSHighResolutionCapable=1`、四项权限用途说明均在；bundle 可执行文件 SHA-256 `ad65bbf7…09a`、大小 6,064,304 字节；
+  `NSHighResolutionCapable=1`、四项权限用途说明均在；bundle 可执行文件 SHA-256 `65a12a28…280c`、大小 6,064,304 字节；
   bundle/DMG 无 xattr、无 `._*`/`.DS_Store`/PNG/iconset 残留；权限为目录 755、文件 644、可执行文件 755；
   二进制字符串里没有 `AUDIODROP_TEST*`、`AUDIODROP_GL_SNAPSHOT`、`[TEST]`、`[DBG]` 等测试钩子；`file` 为
   `Mach-O 64-bit executable x86_64`，`minos 12.0`。
@@ -285,7 +285,7 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
   `screencapturekit shareable content failed: 用户拒绝了应用程序、窗口、显示器捕捉的TCC` 与采集失败指引，进程保持存活；
   TCP 42730/42731/42732 与 UDP 42730/42732 均在监听。`tools/smoke_client_v2.py` 对 `127.0.0.1` 和局域网 IP
   `192.168.229.130` 都能连上 TCP 42730 并收到预期的 `CMD_ERROR reason=3`（采集未就绪），进程不崩溃。
-  直接起第二份二进制：0.058 s 内以 0 退出、stdout/stderr 均为空、`audiodrop.log` 哈希不变，第一份继续存活；
+  直接起第二份二进制：0.24 s 内以 0 退出、stdout/stderr 均为空、`audiodrop.log` 哈希不变，第一份继续存活；
   `open -n /Volumes/AudioDrop/AudioDrop.app` 同样只留一个进程、日志哈希不变。向运行中实例发 SIGTERM：进程正常退出、
   stdout/stderr 为空、日志有 `server stopped`、所有 TCP/UDP 监听关闭、`settings.ini` 被原子重写（mtime 更新、内容完整
   323 字节、无 `.tmp` 残留）、窗口帧已保存；随后 `open /Volumes/AudioDrop/AudioDrop.app` 重新启动后主窗口再次在屏。

@@ -220,7 +220,7 @@ static std::wstring tw(const char* utf8)
 #endif
 
 // Shown in the sidebar and the About card; kept in one place so the two can never drift.
-static const char* const kAppVersion = "0.2.0";
+static const char* const kAppVersion = "0.2.1";
 // The releases page is the one "where do I get updates" answer the app gives.
 #ifdef _WIN32
 static const wchar_t* const kReleasesUrl = L"https://github.com/sheenling/AudioDrop/releases";

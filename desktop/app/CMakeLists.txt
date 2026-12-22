@@ -6,7 +6,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum macOS version" FORCE)
 endif()
 
-project(audiodrop VERSION 0.2.0 LANGUAGES CXX)
+project(audiodrop VERSION 0.2.1 LANGUAGES CXX)
 
 if(APPLE)
     enable_language(OBJCXX)

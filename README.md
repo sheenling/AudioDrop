@@ -22,7 +22,9 @@ Version 0.2.0 adds the **PCM v2** wire protocol (14-byte frame header, per-frame
 sequence/timestamp, jitter buffer, packet-loss concealment, closed-loop
 clock-drift correction) as the default, plus an optional **Opus** codec (10 ms
 frames, VBR ~160 kbps stereo) selected on the PC. Legacy 0.1.1 peers keep
-working through the v1 handshake fallback.
+working through the v1 handshake fallback. The current macOS DMG is version
+0.2.1 (desktop sources bumped to 0.2.1 on 2026-12-22); the Windows installer and
+both APKs are the unchanged 0.2.0 artifacts.
 
 ## Features
 
@@ -53,7 +55,7 @@ working through the v1 handshake fallback.
 | File | For |
 |---|---|
 | `AudioDrop-x64.exe` | Windows 10/11 installer — choose the folder, shortcuts, optional launch |
-| `AudioDrop-macos-x64.dmg` | Intel Macs, macOS 12.0+ — drag `AudioDrop.app` to Applications; ad-hoc signed (not notarized) |
+| `AudioDrop-macos-x64.dmg` | Intel Macs, macOS 12.0+ — version 0.2.1; drag `AudioDrop.app` to Applications; ad-hoc signed (not notarized) |
 | `AudioDrop-arm64.apk` | most phones (arm64-v8a) |
 | `AudioDrop-arm32.apk` | older 32-bit phones (armeabi-v7a) |
 

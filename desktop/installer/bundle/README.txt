@@ -1,4 +1,4 @@
-AudioDrop 0.2.0 (x64)
+AudioDrop 0.2.1 (x64)
 =====================
 Stream audio between your Windows PC and Android phone over the LAN —
 PC sound on the phone (headphones or virtual microphone), or the phone
@@ -21,7 +21,7 @@ SoX Resampler LGPL-2.1, and other libraries).
 
 --------------------------
 
-AudioDrop 0.2.0 (x64)
+AudioDrop 0.2.1 (x64)
 =====================
 在局域网内双向传输电脑与手机之间的声音——电脑的声音送到手机
 （当耳机或虚拟麦克风），手机的声音也能回传给电脑当无线麦克风。
