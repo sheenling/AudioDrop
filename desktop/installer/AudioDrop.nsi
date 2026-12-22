@@ -2,7 +2,7 @@
 ; Build: put the freshly built audiodrop.exe next to bundle\README.txt in one
 ; folder, then from the repo root run:
 ;   makensis.exe /DBUNDLEDIR=<that folder> desktop\installer\AudioDrop.nsi
-; Output: dist\AudioDrop-x64.exe
+; Output: dist\AudioDrop-windows-x64.exe
 
 Unicode true
 !include "MUI2.nsh"
@@ -21,7 +21,7 @@ Unicode true
 !endif
 
 Name "${APPNAME} ${APPVERSION}"
-OutFile "..\..\dist\AudioDrop-x64.exe"
+OutFile "..\..\dist\AudioDrop-windows-x64.exe"
 ; Per-user install: no UAC, and the folder is writable so settings.ini / audiodrop.log can live
 ; next to the exe (the app expects that). Program Files would be read-only for the app.
 InstallDir "$LOCALAPPDATA\Programs\${APPNAME}"

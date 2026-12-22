@@ -60,16 +60,16 @@ first-frame reset flag when a restarted send lane reuses its PC-side id.
 
 | File | For |
 |---|---|
-| `AudioDrop-x64.exe` | Windows 10/11 installer — choose the folder, shortcuts, optional launch (version 0.2.1) |
+| `AudioDrop-windows-x64.exe` | Windows 10/11 installer — choose the folder, shortcuts, optional launch (version 0.2.1) |
 | `AudioDrop-macos-x64.dmg` | Intel Macs, macOS 12.0+ — version 0.2.1; drag `AudioDrop.app` to Applications; ad-hoc signed (not notarized) |
-| `AudioDrop-arm64.apk` | most phones (arm64-v8a) — version 0.2.1 (3018) |
-| `AudioDrop-arm32.apk` | older 32-bit phones (armeabi-v7a) — version 0.2.1 (3018) |
+| `AudioDrop-android-arm64.apk` | most phones (arm64-v8a) — version 0.2.1 (3018) |
+| `AudioDrop-android-arm32.apk` | older 32-bit phones (armeabi-v7a) — version 0.2.1 (3018) |
 
 All four are attached to [Releases](https://github.com/sheenling/AudioDrop/releases).
 
 ## Quick start
 
-1. **PC** — run `AudioDrop-x64.exe` and allow the Windows Firewall prompt on
+1. **PC** — run `AudioDrop-windows-x64.exe` and allow the Windows Firewall prompt on
    private networks. **Mac** — open `AudioDrop-macos-x64.dmg`, drag `AudioDrop.app`
    to Applications and launch it, allowing the microphone / Screen & System Audio
    Recording and incoming-connection (local network) prompts when asked (see the macOS notes

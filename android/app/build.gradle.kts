@@ -74,7 +74,7 @@ android {
         }
     }
 
-    // One APK per phone ABI; dist ships them renamed to AudioDrop-arm64.apk / AudioDrop-arm32.apk
+    // One APK per phone ABI; dist ships them renamed to AudioDrop-android-arm64.apk / AudioDrop-android-arm32.apk
     // (armeabi-v7a). x86/x86_64 are emulator-only and not shipped — add them to this list and
     // rebuild locally when an emulator build is needed. versionCode stays the single monotonic
     // series shared by every ABI.

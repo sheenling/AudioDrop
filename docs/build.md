@@ -131,7 +131,7 @@ Prerequisites: [NSIS 3.x](https://nsis.sourceforge.io/).
 makensis.exe /DBUNDLEDIR=<bundle folder> desktop\installer\AudioDrop.nsi
 ```
 
-Output: `dist\AudioDrop-x64.exe` (create the `dist` folder first).
+Output: `dist\AudioDrop-windows-x64.exe` (create the `dist` folder first).
 
 ## Android app
 
@@ -170,9 +170,9 @@ keyPassword=...
 Without it, `assembleRelease` produces an unsigned APK; debug builds work out
 of the box. Output: one APK per phone ABI in
 `android/app/build/outputs/apk/release/`, named
-`AudioDrop-<version>-<abi>-release.apk` (for 0.2.0:
-`AudioDrop-0.2.0-arm64-v8a-release.apk` / `AudioDrop-0.2.0-armeabi-v7a-release.apk`);
-the release renames them to `AudioDrop-arm64.apk` / `AudioDrop-arm32.apk`.
+`AudioDrop-<version>-<abi>-release.apk` (for 0.2.1:
+`AudioDrop-0.2.1-arm64-v8a-release.apk` / `AudioDrop-0.2.1-armeabi-v7a-release.apk`);
+the release renames them to `AudioDrop-android-arm64.apk` / `AudioDrop-android-arm32.apk`.
 `splits.abi` ships arm64-v8a and armeabi-v7a; add `x86_64` to the split list
 for an emulator build.
 
