@@ -307,14 +307,40 @@ public:
     }
     virtual ~capture_session() = default;
 
-    /** Starts the capture; on failure fills `err` with a message the UI can show. */
-    virtual bool start(std::string& err) = 0;
+    /** Starts the capture; on failure fills `err` with a message the UI can show. A set
+     *  `cancel` flag aborts permission / stream-start waits promptly so stop() never stalls. */
+    virtual bool start(std::string& err, const std::atomic_bool* cancel) = 0;
     /** Stops and releases the capture; may be called after a failed start too. */
     virtual void stop() = 0;
+    /** Polls deferred callback failures from the capture thread (never from a realtime callback). */
+    virtual void poll() {}
 
 protected:
     std::shared_ptr<capture_state> _state;
 };
+
+/** Waits for `sem` in 50 ms slices so a stop request can cancel a TCC / ScreenCaptureKit wait. */
+bool wait_semaphore(dispatch_semaphore_t sem, int seconds, const std::atomic_bool* cancel, bool& cancelled)
+{
+    cancelled = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    for (;;) {
+        if (cancel && cancel->load(std::memory_order_acquire)) {
+            cancelled = true;
+            return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return false;
+        }
+        const auto left_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        const int64_t slice_ms = std::min<int64_t>(50, std::max<int64_t>(1, left_ms));
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, slice_ms * NSEC_PER_MSEC)) == 0) {
+            return true;
+        }
+    }
+}
 
 } // namespace
 
@@ -374,6 +400,11 @@ API_AVAILABLE(macos(13.0))
         getShareableContentExcludingDesktopWindows:NO
                               onScreenWindowsOnly:YES
                                 completionHandler:^(SCShareableContent* content, NSError* error) {
+                                  auto* ctx = static_cast<sck_ctx*>(self->_ctx);
+                                  if (!ctx || ctx->stopping.load(std::memory_order_acquire)) {
+                                      done(NO, @"capture was cancelled");
+                                      return;
+                                  }
                                   if (error || !content || content.displays.count == 0) {
                                       NSString* msg = error ? error.localizedDescription
                                                             : @"no display available (screen recording permission?)";
@@ -414,17 +445,37 @@ API_AVAILABLE(macos(13.0))
                                       done(NO, msg);
                                       return;
                                   }
-                                  self->_queue = q;
-                                  self->_stream = stream;
-                                  [stream startCaptureWithCompletionHandler:^(NSError* start_error) {
-                                    if (start_error) {
-                                        spdlog::warn("screencapturekit startCapture failed: {}",
-                                                     start_error.localizedDescription.UTF8String);
-                                        done(NO, start_error.localizedDescription);
+                                  BOOL cancelled = NO;
+                                  @synchronized(self) {
+                                    auto* current = static_cast<sck_ctx*>(self->_ctx);
+                                    if (!current || current->stopping.load(std::memory_order_acquire)) {
+                                        cancelled = YES;
                                     } else {
-                                        done(YES, nil);
+                                        self->_queue = q;
+                                        self->_stream = stream;
+                                        // Hold the lock while arming startCapture so stopWithCompletion
+                                        // sees either no stream yet (and sets stopping, which we just
+                                        // checked) or a stream whose start was already requested.
+                                        [stream startCaptureWithCompletionHandler:^(NSError* start_error) {
+                                          if (start_error) {
+                                              spdlog::warn("screencapturekit startCapture failed: {}",
+                                                           start_error.localizedDescription.UTF8String);
+                                              @synchronized(self) {
+                                                if (self->_stream == stream) {
+                                                    self->_stream = nil;
+                                                    self->_queue = nil;
+                                                }
+                                              }
+                                              done(NO, start_error.localizedDescription);
+                                          } else {
+                                              done(YES, nil);
+                                          }
+                                        }];
                                     }
-                                  }];
+                                  }
+                                  if (cancelled) {
+                                      done(NO, @"capture was cancelled");
+                                  }
                                 }];
 }
 
@@ -434,8 +485,12 @@ API_AVAILABLE(macos(13.0))
     if (ctx) {
         ctx->stopping.store(true, std::memory_order_release);
     }
-    SCStream* stream = _stream;
-    _stream = nil;
+    SCStream* stream = nil;
+    @synchronized(self) {
+        stream = _stream;
+        _stream = nil;
+        _queue = nil;
+    }
     if (!stream) {
         completion();
         return;
@@ -564,10 +619,14 @@ public:
         stop();
     }
 
-    bool start(std::string& err) override
+    bool start(std::string& err, const std::atomic_bool* cancel) override
     {
         if (@available(macOS 13.0, *)) {
             ADSystemAudioCapture* cap = [[ADSystemAudioCapture alloc] initWithFramer:_framer state:_state];
+            // Retain immediately: a timeout/failure below, or stop() during the wait, must be able
+            // to cancel and release the object (otherwise a late start completion would leave a
+            // live ScreenCaptureKit stream with nobody holding it).
+            _cap = (__bridge_retained void*)cap;
             __block BOOL ok = NO;
             __block NSString* message = nil;
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -576,10 +635,13 @@ public:
               message = error;
               dispatch_semaphore_signal(sem);
             }];
-            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC))) != 0) {
-                // The permission prompt may still be on screen; our local reference is released on
-                // return (the completion blocks keep the object alive until the system finishes).
-                err = "timed out waiting for system audio capture to start";
+            bool cancelled = false;
+            if (!wait_semaphore(sem, 30, cancel, cancelled)) {
+                // The permission prompt may still be on screen; stop() marks the capture cancelled so
+                // the pending completion never starts a ghost stream.
+                stop();
+                err = cancelled ? "system audio capture start cancelled"
+                                : "timed out waiting for system audio capture to start";
                 return false;
             }
             if (!ok) {
@@ -591,7 +653,6 @@ public:
                                   detail);
                 return false;
             }
-            _cap = (__bridge_retained void*)cap;
             return true;
         }
         err = "system audio capture requires macOS 13 or later; choose the microphone source instead";
@@ -633,7 +694,7 @@ namespace {
 // ---------------------------------------------------------------- microphone (AUHAL input unit)
 
 /** Shows the microphone TCC prompt if needed and blocks the capture thread until it is answered. */
-bool ensure_microphone_permission(std::string& err)
+bool ensure_microphone_permission(std::string& err, const std::atomic_bool* cancel)
 {
     const AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
     if (status == AVAuthorizationStatusAuthorized) {
@@ -647,13 +708,23 @@ bool ensure_microphone_permission(std::string& err)
                                    granted = granted_access;
                                    dispatch_semaphore_signal(sem);
                                  }];
-        // Generous wait: the user has to find and answer the system dialog.
-        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC))) == 0 &&
-            granted) {
-            return true;
+        // Generous wait (in 50 ms slices): the user has to find and answer the system dialog, but
+        // stopping capture / quitting the app must not block for the whole minute.
+        bool cancelled = false;
+        if (wait_semaphore(sem, 60, cancel, cancelled)) {
+            if (granted) {
+                return true;
+            }
+            err = "麦克风权限未授予：请在「系统设置 → 隐私与安全性 → 麦克风」里允许 AudioDrop 后重启程序。 / "
+                  "microphone permission was not granted (System Settings > Privacy & Security > Microphone)";
+            return false;
         }
-        err = "麦克风权限未授予：请在「系统设置 → 隐私与安全性 → 麦克风」里允许 AudioDrop 后重启程序。 / "
-              "microphone permission was not granted (System Settings > Privacy & Security > Microphone)";
+        if (cancelled) {
+            err = "microphone permission request cancelled";
+            return false;
+        }
+        err = "timed out waiting for microphone permission; allow AudioDrop in "
+              "System Settings > Privacy & Security > Microphone and restart the app";
         return false;
     }
     err = "麦克风权限被拒绝：请在「系统设置 → 隐私与安全性 → 麦克风」里允许 AudioDrop 后重启程序。 / "
@@ -674,7 +745,7 @@ public:
         stop();
     }
 
-    bool start(std::string& err) override
+    bool start(std::string& err, const std::atomic_bool* cancel) override
     {
         const bool is_default = _endpoint_id.empty() || _endpoint_id == "default";
         const AudioDeviceID dev = resolve_device(_endpoint_id, true);
@@ -689,7 +760,11 @@ public:
             err = "the audio device did not report a usable format";
             return false;
         }
-        if (!ensure_microphone_permission(err)) {
+        if (!ensure_microphone_permission(err, cancel)) {
+            return false;
+        }
+        if (cancel && cancel->load(std::memory_order_acquire)) {
+            err = "microphone capture start cancelled";
             return false;
         }
 
@@ -817,13 +892,12 @@ private:
         }
         const size_t samples = (size_t)frames * (size_t)self->_channels;
         if (samples > self->_buf.size()) {
-            // Never resize on the realtime thread: the buffer is sized for kMaxSliceFrames, which
-            // is also the unit's MaximumFramesPerSlice. A slice beyond it is a hard failure rather
-            // than an allocation in the audio callback.
+            // Never resize/log/lock on the realtime thread: the buffer is sized for
+            // kMaxSliceFrames, which is also the unit's MaximumFramesPerSlice. Record the failure
+            // atomically and let poll() report it from the capture thread.
             if (!self->_callback_failed.exchange(true, std::memory_order_acq_rel)) {
-                spdlog::error("AudioUnitRender slice too large: {} frames (buffer holds {} frames)", frames,
-                              kMaxSliceFrames);
-                self->_state->fail(fmt::format("microphone capture failed ({} frames exceeds the buffer)", frames));
+                self->_callback_overflow.store(true, std::memory_order_relaxed);
+                self->_callback_error.store(0, std::memory_order_relaxed);
             }
             return noErr;
         }
@@ -835,8 +909,8 @@ private:
         const OSStatus st = AudioUnitRender(self->_unit, flags, ts, bus, frames, &abl);
         if (st != noErr) {
             if (!self->_callback_failed.exchange(true, std::memory_order_acq_rel)) {
-                spdlog::error("AudioUnitRender failed: {}", (int)st);
-                self->_state->fail(fmt::format("microphone capture failed (AudioUnitRender {})", (int)st));
+                self->_callback_overflow.store(false, std::memory_order_relaxed);
+                self->_callback_error.store((int)st, std::memory_order_relaxed);
             }
             return noErr;
         }
@@ -845,6 +919,25 @@ private:
         return noErr;
     }
 
+public:
+    /** Runs on the capture thread: turns an atomic callback failure into a user-visible error. */
+    void poll() override
+    {
+        if (!_callback_failed.load(std::memory_order_acquire) ||
+            _failure_reported.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        if (_callback_overflow.load(std::memory_order_relaxed)) {
+            spdlog::error("AudioUnitRender slice too large: buffer holds {} frames", kMaxSliceFrames);
+            _state->fail(fmt::format("microphone capture failed (slice exceeded {} frames)", kMaxSliceFrames));
+        } else {
+            const int st = _callback_error.load(std::memory_order_relaxed);
+            spdlog::error("AudioUnitRender failed: {}", st);
+            _state->fail(fmt::format("microphone capture failed (AudioUnitRender {})", st));
+        }
+    }
+
+private:
     std::shared_ptr<pcm_v2::framer> _framer;
     std::string _endpoint_id;
     AudioUnit _unit = nullptr;
@@ -852,6 +945,9 @@ private:
     std::vector<float> _buf;
     std::atomic_bool _stopping { false };
     std::atomic_bool _callback_failed { false };
+    std::atomic_bool _callback_overflow { false };
+    std::atomic_int _callback_error { 0 };
+    std::atomic_bool _failure_reported { false };
 };
 
 } // namespace
@@ -915,6 +1011,14 @@ void audio_manager::do_loopback_recording(std::shared_ptr<network_manager> netwo
     // One shared framer for the session; the capture callback keeps a shared_ptr so a late buffer
     // after stop() can never touch a destroyed framer.
     auto framer = std::make_shared<pcm_v2::framer>();
+    // Seed drift/adaptive state before configure() so the resampler is created on this thread
+    // with the right rate; the capture thread's push() then only slews the existing handle.
+    const bool adaptive_drift =
+        network_manager ? network_manager->get_drift_control_enabled() : (config.proto_version >= 2);
+    if (network_manager) {
+        framer->set_adaptive_drift(adaptive_drift);
+        framer->set_drift_ppm(network_manager->get_recommended_drift_ppm());
+    }
     pcm_v2::native_format nf;
     nf.sample_rate = in_rate;
     nf.channels = in_channels;
@@ -927,7 +1031,7 @@ void audio_manager::do_loopback_recording(std::shared_ptr<network_manager> netwo
                               uint8_t flags) {
                 network_manager->broadcast_v2_frame(frame, frame_len, pcm, pcm_len, flags);
             },
-            config.proto_version >= 2)) {
+            adaptive_drift)) {
         spdlog::error("pcm_v2 framer configure failed (frame_ms_x10={}, native rate={})", eff_frame_ms_x10, in_rate);
         set_capture_error("the audio format converter could not be initialised");
         return;
@@ -935,11 +1039,6 @@ void audio_manager::do_loopback_recording(std::shared_ptr<network_manager> netwo
     spdlog::info("pcm_v2 framer: {} Hz / {} ch / 32 bit float -> 48000 Hz / {}-bit{} / stereo, frame {} ms ({} samples), codec {}",
                  in_rate, in_channels, framer->output_bits(), framer->output_float() ? " float" : "",
                  framer->frame_ms_x10() / 10.0, framer->frame_samples(), is_opus ? "opus" : "pcm");
-
-    if (network_manager) {
-        framer->set_adaptive_drift(network_manager->get_drift_control_enabled());
-        framer->set_drift_ppm(network_manager->get_recommended_drift_ppm());
-    }
 
     auto state = std::make_shared<capture_state>();
     std::unique_ptr<capture_session> session;
@@ -959,14 +1058,18 @@ void audio_manager::do_loopback_recording(std::shared_ptr<network_manager> netwo
         session = std::make_unique<mic_capture_session>(framer, state, config.endpoint_id);
     }
     if (session && start_err.empty()) {
-        if (!session->start(start_err)) {
+        if (!session->start(start_err, &_stopped)) {
             session.reset();
         }
     }
     if (!session) {
         if (!start_err.empty()) {
-            spdlog::error("capture start failed: {}", start_err);
-            set_capture_error(start_err);
+            if (_stopped.load(std::memory_order_acquire)) {
+                spdlog::info("capture start cancelled: {}", start_err);
+            } else {
+                spdlog::error("capture start failed: {}", start_err);
+                set_capture_error(start_err);
+            }
         }
         _format_ready.store(false, std::memory_order_release);
         return;
@@ -981,6 +1084,7 @@ void audio_manager::do_loopback_recording(std::shared_ptr<network_manager> netwo
             framer->set_adaptive_drift(network_manager->get_drift_control_enabled());
             framer->set_drift_ppm(network_manager->get_recommended_drift_ppm());
         }
+        session->poll();
         if (state->failed.load(std::memory_order_acquire)) {
             set_capture_error(state->get_error());
             break;

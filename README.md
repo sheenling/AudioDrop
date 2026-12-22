@@ -44,7 +44,7 @@ working through the v1 handshake fallback.
 | | |
 |---|---|
 | Windows | 10 / 11, 64-bit. The installer is per-user (no admin). A machine without the VC++ 2015-2022 redistributable needs it installed. |
-| macOS | 12.0+ (Monterey or newer), including macOS 15 and 26+. The shipped `x64` DMG is for Intel Macs; on Apple Silicon run it through Rosetta 2 or build the native `arm64` package on an arm64 Mac. System-sound capture needs macOS 13+ (mic capture, uplink and UI work on 12+). UI is Cocoa + Metal (layer-backed view) with an OpenGL 3.2 Core fallback for Macs/VMs without Metal; the bundle includes the app icon, App/Window menus, saves and clamps its window frame, and runs only one instance (a second launch brings the existing window back, including from the background). The Mac UI uses a 0.70× type scale (≈10.9 pt body text) and a 720×480 pt default window (min 680×430 pt) so it stays compact beside the menu bar and Dock even on a 1280×800 MacBook screen. |
+| macOS | 12.0+ deployment target (Monterey or newer); runtime-tested only on macOS 15.8.1 (12–14 and 26+ are untested). The shipped `x64` DMG is for Intel Macs; on Apple Silicon run it through Rosetta 2 or build the native `arm64` package on an arm64 Mac (Apple has said macOS 26 is the last Intel Mac release and Rosetta 2 runs through macOS 27). System-sound capture needs macOS 13+ (mic capture, uplink and UI are designed to work on 12+). UI is Cocoa + Metal (layer-backed view) with an OpenGL 3.2 Core fallback for Macs/VMs without Metal (OpenGL is deprecated; use a Metal-capable Mac on 26+). The bundle includes the canonical app icon, localized App/Window menus, saves and clamps its window frame, writes `settings.ini` atomically, and runs only one instance (an `flock` lock; a second launch brings the existing window back, including from the background). The Mac UI uses a 0.84× type scale (13.02 pt body, 19.32 pt headings) and a 720×480 pt default window (min 680×430 pt) so it stays readable yet compact beside the menu bar and Dock even on a 1280×800 MacBook screen. |
 | Android | 7.0+ (API 24). 麦克风 injection: Android 12+. 本机外放 capture: Android 10+. |
 | Network | Same LAN, Wi-Fi or USB tethering (or `adb reverse`). Nothing is exposed to the internet — but see the trusted-network note under [Notes](#notes). |
 
@@ -130,12 +130,15 @@ in 设置 — otherwise set the PC to `48000 Hz`.
   `~/Library/Application Support/AudioDrop/` (a signed `.app` bundle is not
   writable). Closing the window keeps the app running in the Dock so streaming
   continues; click the Dock icon (or launch AudioDrop again — only one instance
-  runs, and a second launch brings the existing window back and to the front) to
+  runs; a second launch hands off without touching the running instance's log and
+  brings the existing window back and to the front) to
   reopen it, or turn off 设置 → 关闭窗口后继续在后台运行 if closing should quit.
   The window opens at 720×480 pt (min 680×430 pt; resizable, pages scroll when
   short) and remembers its last size and position between launches. The menu bar
-  has the standard AudioDrop and Window menus (⌘W close, ⌘M minimize, ⌘Q quit);
-  quitting stops the server and saves settings.
+  has the standard App and Window menus (⌘W close, ⌘M minimize, ⌘Q quit) whose
+  titles follow the in-app 简体中文 / English language setting; quitting stops the
+  server and saves settings. If the app cannot create its window, it shows an
+  error alert instead of exiting silently.
   Allow **麦克风** for the microphone source and **屏幕与系统音频录制** for the
   system-sound source (macOS 13+), plus incoming connections / local network when
   the system asks. The DMG is ad-hoc signed and not notarized: a copy downloaded from the
@@ -204,7 +207,7 @@ Opus `.so` is not committed) — dependencies come from vcpkg and Gradle.
 - [docs/usage.md](docs/usage.md) — every page and control of both apps, injection pairing, troubleshooting
 - [docs/design.md](docs/design.md) — transport, protocol, injection and ports
 - [docs/build.md](docs/build.md) — build from source, repository layout
-- [docs/16-macos-port.md](docs/16-macos-port.md) — macOS port details: ScreenCaptureKit/AUHAL backends, icon, menus, Metal/OpenGL views, termination and single-instance handoff, permissions, build steps and the macOS 15 / 26+ compatibility notes (Chinese)
+- [docs/16-macos-port.md](docs/16-macos-port.md) — macOS port details: ScreenCaptureKit/AUHAL backends, icon, localized menus, Metal/OpenGL views, termination, `flock` single-instance handoff, permissions, build steps, audit fixes and the macOS version compatibility notes (Chinese)
 
 ## Licence
 

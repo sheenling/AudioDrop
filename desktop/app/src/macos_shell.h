@@ -2,7 +2,7 @@
 // 3.2 Core fallback when Metal is unavailable). main.cpp stays plain C++: everything AppKit /
 // Objective-C lives in macos_shell.mm.
 //
-// Layout units are AppKit points: the caller opens a 720x480 pt window at g_scale 0.70 (the Mac
+// Layout units are AppKit points: the caller opens a 720x480 pt window at g_scale 0.84 (the Mac
 // type scale). ImGui's DisplayFramebufferScale comes from the window's backingScaleFactor, so
 // Retina screens render and rasterize text at native density. The window is clamped to the screen's
 // visible area, kept at least 680x430 pt, and its frame is remembered between launches.
@@ -21,20 +21,28 @@
 namespace platform_mac {
 
 /**
- * If another copy of AudioDrop is already running, ask LaunchServices to reopen it (which
- * activates it and shows a window hidden with "keep running in the background") and return true.
- * Call at the top of main() before opening the log and settings: the log is truncated on startup,
- * so a second launch must hand off before touching it. Returns false when this is the only copy.
+ * Single-instance handoff. Takes an exclusive flock on <config_dir>/instance.lock; if this process
+ * gets it, returns false and holds the lock for the rest of the process lifetime. If another copy
+ * already holds it, asks that copy (by PID from the lock file, via LaunchServices reopen) to show
+ * its window and come to the front, then returns true so the caller exits before opening the log.
  */
 bool handoff_to_running_instance();
+
+/**
+ * Localized main menu (About/Hide/Quit/Window items). Safe to call before init(): stores the
+ * language; init() builds the menu with it. Safe to call after init(): rebuilds app.mainMenu.
+ */
+void set_menu_language(bool english);
+
+/** Shows a modal AppKit alert (used when the shell cannot initialise from a Finder launch). */
+void show_error_alert(const std::string& title, const std::string& message);
 
 /**
  * Creates NSApplication, the main menu, the window (clamped to the screen's visible area, frame
  * restored from the last run when available) and the view, then initialises ImGui's OSX platform
  * backend (and caller's renderer backend). Uses Metal (CAMetalLayer) when MTLCreateSystemDefaultDevice()
  * is available, otherwise falls back to NSOpenGLView + imgui_impl_opengl3. Returns false when neither
- * renderer is available (err filled) or when another instance of the app is already running (err left
- * empty: the other instance was brought to the front).
+ * renderer is available (err filled).
  */
 bool init(int width, int height, const char* title, std::string& err);
 
@@ -76,8 +84,12 @@ void set_close_to_background(bool enabled);
 /** ~/Library/Application Support/AudioDrop, created on demand. */
 std::string config_dir();
 
-/** Path of a CJK-capable system font file ("" if none was found). */
-std::string resolve_ui_font();
+/** A CJK-capable system font file plus the face index inside a .ttc collection (0 usually). */
+struct UiFont {
+    std::string path;
+    int face_index = 0;
+};
+UiFont resolve_ui_font();
 
 /** Opens a folder/file in Finder or a URL in the default browser. */
 void open_path(const std::string& path);

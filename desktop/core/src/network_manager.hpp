@@ -307,7 +307,7 @@ private:
     void remove_uplink_by_peer(std::shared_ptr<tcp_socket>& peer);
     void feed_uplink(int id, const uint8_t* data, size_t bytes);
     void send_v2_frame_to_peer(const std::shared_ptr<peer_info_t>& info, const std::shared_ptr<std::vector<uint8_t>>& frame);
-    void send_udp_chunks_to_peer(const std::shared_ptr<peer_info_t>& info, const std::shared_ptr<std::vector<uint8_t>>& pcm);
+    void send_udp_chunks_to_peer(const std::shared_ptr<peer_info_t>& info, const std::shared_ptr<std::vector<uint8_t>>& data, size_t offset, size_t length);
     /** Updates `_drift_ppm` from a phone stats report (buffered level vs target). */
     void update_drift_feedback(const uint32_t stats[6]);
 

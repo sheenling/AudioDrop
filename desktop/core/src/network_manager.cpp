@@ -19,6 +19,7 @@
 #include "audio_manager.hpp"
 #include "opus_codec.hpp"
 
+#include <algorithm>
 #include <list>
 #include <ranges>
 #include <coroutine>
@@ -137,24 +138,35 @@ std::vector<std::string> network_manager::get_address_list()
 #endif
 
 #if defined(linux) || defined(__APPLE__)
-    struct ifaddrs* ifaddrs;
-    if (getifaddrs(&ifaddrs) == -1) {
+    struct ifaddrs* ifaddrs = nullptr;
+    if (getifaddrs(&ifaddrs) != 0) {
         return address_list;
     }
 
     for (auto ifa = ifaddrs; ifa; ifa = ifa->ifa_next) {
-        if (!ifa->ifa_addr) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) {
             continue;
         }
-        if (ifa->ifa_addr->sa_family != AF_INET) {
+        // Only interfaces that are up and running: down adapters (unplugged Ethernet, stale
+        // VPN utun) would otherwise be offered to the phone and fail to connect.
+        if ((ifa->ifa_flags & IFF_UP) == 0 || (ifa->ifa_flags & IFF_RUNNING) == 0) {
             continue;
         }
-        if (ifa->ifa_flags & IFF_LOOPBACK) {
+        // Loopback, point-to-point tunnels (utun/PPP) and link-local 169.254/16 are not reachable
+        // from a phone on the LAN; on macOS several virtual interfaces carry 169.254 addresses.
+        if (ifa->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) {
             continue;
         }
-        auto sockaddr = (sockaddr_in*)ifa->ifa_addr;
-        char buf[50];
-        if (inet_ntop(AF_INET, &sockaddr->sin_addr, buf, sizeof(buf))) {
+        const auto* sockaddr = reinterpret_cast<const sockaddr_in*>(ifa->ifa_addr);
+        const uint32_t host = ntohl(sockaddr->sin_addr.s_addr);
+        if ((host & 0xffff0000u) == 0xa9fe0000u) {
+            continue;
+        }
+        char buf[INET_ADDRSTRLEN] = {};
+        if (!inet_ntop(AF_INET, &sockaddr->sin_addr, buf, sizeof(buf))) {
+            continue;
+        }
+        if (std::find(address_list.begin(), address_list.end(), buf) == address_list.end()) {
             address_list.emplace_back(buf);
         }
     }
@@ -176,31 +188,38 @@ std::string network_manager::select_default_address(const std::vector<std::strin
         return {};
     }
 
-    auto is_private_address = [](const std::string& address) {
-        constexpr uint32_t private_addr_list[] = {
-            0x0a000000,
-            0xac100000,
-            0xc0a80000,
-        };
-
-        uint32_t addr;
-        inet_pton(AF_INET, address.c_str(), &addr);
-        addr = ntohl(addr);
-        for (auto&& private_addr : private_addr_list) {
-            if ((addr & private_addr) == private_addr) {
-                return true;
-            }
+    // RFC 1918 LAN ranges: 10/8, 172.16/12, 192.168/16. Proper masks matter — using the prefix
+    // value itself as a mask treated public ranges such as 172.48.x.x as private.
+    constexpr uint32_t kPrivatePrefix[] = { 0x0a000000u, 0xac100000u, 0xc0a80000u };
+    constexpr uint32_t kPrivateMask[] = { 0xff000000u, 0xfff00000u, 0xffff0000u };
+    auto parse = [](const std::string& address, uint32_t& host) {
+        in_addr parsed {};
+        if (inet_pton(AF_INET, address.c_str(), &parsed) != 1) {
+            return false;
         }
-
-        return false;
+        host = ntohl(parsed.s_addr);
+        return true;
     };
 
-    for (auto&& address : address_list) {
-        if (is_private_address(address)) {
-            return address;
+    for (const auto& address : address_list) {
+        uint32_t host = 0;
+        if (!parse(address, host)) {
+            continue;
+        }
+        for (size_t i = 0; i < 3; i++) {
+            if ((host & kPrivateMask[i]) == kPrivatePrefix[i]) {
+                return address;
+            }
         }
     }
-    return address_list.front();
+    for (const auto& address : address_list) {
+        uint32_t host = 0;
+        if (!parse(address, host) || (host & 0xffff0000u) == 0xa9fe0000u || host == 0) {
+            continue;
+        }
+        return address;
+    }
+    return {};
 }
 
 void network_manager::set_protocol_version(int proto_version)
@@ -1781,18 +1800,21 @@ void network_manager::send_v2_frame_to_peer(const std::shared_ptr<peer_info_t>& 
 }
 
 void network_manager::send_udp_chunks_to_peer(const std::shared_ptr<peer_info_t>& info,
-                                               const std::shared_ptr<std::vector<uint8_t>>& pcm)
+                                               const std::shared_ptr<std::vector<uint8_t>>& data,
+                                               size_t offset, size_t length)
 {
-    if (!info || !pcm || pcm->empty() || !_ioc || !_udp_server) {
+    if (!info || !data || !_ioc || !_udp_server || offset > data->size() ||
+        length == 0 || length > data->size() - offset) {
         return;
     }
     if (info->udp_peer.port() == 0) {
         return;
     }
     constexpr size_t max_seg = 1464; // aligned to 16-bit stereo (4 B)
-    for (size_t pos = 0; pos < pcm->size(); pos += max_seg) {
-        const size_t n = std::min(max_seg, pcm->size() - pos);
-        auto chunk = std::make_shared<std::vector<uint8_t>>(pcm->begin() + pos, pcm->begin() + pos + n);
+    for (size_t pos = 0; pos < length; pos += max_seg) {
+        const size_t n = std::min(max_seg, length - pos);
+        auto chunk = std::make_shared<std::vector<uint8_t>>(
+            data->begin() + offset + pos, data->begin() + offset + pos + n);
         _udp_server->async_send_to(
             asio::buffer(*chunk), info->udp_peer,
             [chunk](const asio::error_code& ec, std::size_t /*bytes*/) {
@@ -1809,17 +1831,20 @@ void network_manager::broadcast_v2_frame(const uint8_t* frame, size_t frame_len,
     if (!_ioc || !frame || frame_len < pcm_v2::kHeaderSize) {
         return;
     }
+    const bool is_opus = (flags & pcm_v2::kFlagOpus) != 0;
     auto frame_copy = std::make_shared<std::vector<uint8_t>>(frame, frame + frame_len);
+    // PCM frames already carry their payload inside frame_copy (header + payload), so v1 peers
+    // can be fed from that shared copy. Only Opus frames need a separate 16-bit PCM copy for the
+    // Opus->PCM fallback and legacy v1 datagrams.
     std::shared_ptr<std::vector<uint8_t>> pcm_copy;
-    if (pcm && pcm_len > 0) {
+    if (is_opus && pcm && pcm_len > 0) {
         pcm_copy = std::make_shared<std::vector<uint8_t>>(pcm, pcm + pcm_len);
     }
 
-    asio::post(*_ioc, [self = shared_from_this(), frame_copy, pcm_copy, flags] {
+    asio::post(*_ioc, [self = shared_from_this(), frame_copy, pcm_copy, flags, is_opus] {
         if (!self->_ioc) {
             return;
         }
-        const bool is_opus = (flags & pcm_v2::kFlagOpus) != 0;
 
         // If the PC is encoding Opus but a v2 peer negotiated PCM (phone lacks Opus), rebuild the
         // same audio as 7.5 ms PCM v2 frames from the Opus frame's PCM payload. The 480-frame PCM
@@ -1871,9 +1896,17 @@ void network_manager::broadcast_v2_frame(const uint8_t* frame, size_t frame_len,
                         self->send_v2_frame_to_peer(info, ff);
                     }
                 }
-            } else if (pcm_copy) {
-                // Old phone (v1): bare PCM split into 1464 B datagrams.
-                self->send_udp_chunks_to_peer(info, pcm_copy);
+            } else {
+                // Old phone (v1): bare PCM split into 1464 B datagrams. Opus frames use the
+                // decoded 16-bit PCM payload; PCM frames use the payload inside frame_copy.
+                if (is_opus) {
+                    if (pcm_copy) {
+                        self->send_udp_chunks_to_peer(info, pcm_copy, 0, pcm_copy->size());
+                    }
+                } else if (frame_copy->size() > pcm_v2::kHeaderSize) {
+                    self->send_udp_chunks_to_peer(info, frame_copy, pcm_v2::kHeaderSize,
+                                                  frame_copy->size() - pcm_v2::kHeaderSize);
+                }
             }
         }
     });

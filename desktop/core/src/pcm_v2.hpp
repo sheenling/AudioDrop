@@ -177,6 +177,7 @@ private:
 
     frame_cb _cb;
     std::vector<uint8_t> _carry;
+    size_t _carry_read = 0;
     std::vector<float> _f32_in;
     std::vector<float> _f32_out;
     std::vector<int16_t> _i16_tmp;
@@ -194,7 +195,6 @@ private:
     bool _resampler_vr = false;
     int _resampler_drift_ppm = 0;
 
-    void push_streaming();
     void emit_frame(const uint8_t* payload, size_t payload_len, const uint8_t* pcm, size_t pcm_len, uint8_t flags);
 };
 

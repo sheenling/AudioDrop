@@ -123,10 +123,12 @@ protocol and ports as the Windows agent below.
   the Dock icon, or launch AudioDrop again (only one instance runs — a second
   launch brings the existing window back and to the front without touching its
   log), to reopen it, and use Cmd+Q to quit. Turn it off to quit when the window
-  closes. The menu bar has the standard AudioDrop and Window menus (⌘W close,
-  ⌘M minimize, ⌘Q quit — which stops the server and saves settings). The window
-  opens at 720×480 pt (min 680×430 pt) and remembers its frame. There is no
-  menu-bar icon; the Dock is the macOS equivalent of the tray.
+  closes. The menu bar has the standard App and Window menus (⌘W close,
+  ⌘M minimize, ⌘Q quit — which stops the server and saves settings); their titles
+  follow the in-app 简体中文 / English setting. The window opens at 720×480 pt
+  (min 680×430 pt), uses a 0.84× type scale (13.02 pt body, 19.32 pt headings)
+  and remembers its frame. If the window cannot be created, an error alert is
+  shown. There is no menu-bar icon; the Dock is the macOS equivalent of the tray.
 - **Permissions** — the first capture raises the system prompt for **麦克风**
   (microphone source) or **屏幕与系统音频录制** (system-sound source, macOS
   13+); the firewall also asks whether AudioDrop may accept incoming
@@ -138,12 +140,16 @@ protocol and ports as the Windows agent below.
   bypasses Gatekeeper — use System Settings → Privacy & Security → **Open
   Anyway**, or run `xattr -dr com.apple.quarantine /Applications/AudioDrop.app`.
 - **macOS versions** — the app targets macOS 12.0+; system-sound capture needs
-  macOS 13+, while microphone capture, uplink playback and the UI work on 12+.
-  macOS 15 is tested; macOS 26+ is forward-compatible. On a Mac without Metal
-  (some virtual machines) the UI falls back to OpenGL 3.2 Core automatically.
+  macOS 13+, while microphone capture, uplink playback and the UI are designed
+  to work on 12+. Only macOS 15.8.1 has been run-tested; macOS 12–14 and 26+
+  are untested. On a Mac without Metal (some virtual machines) the UI falls back
+  to OpenGL 3.2 Core automatically; OpenGL is deprecated, so on macOS 26+ use a
+  Mac with Metal.
 - **Apple Silicon** — the published DMG is Intel x64; run it through Rosetta 2
   or build the native `arm64` package on an arm64 Mac with
-  `desktop/build-macos.sh`.
+  `desktop/build-macos.sh`. Apple has said macOS 26 is the last Intel Mac
+  release and Rosetta 2 runs through macOS 27, so prefer the native `arm64`
+  build for long-term use.
 
 ## Android app
 

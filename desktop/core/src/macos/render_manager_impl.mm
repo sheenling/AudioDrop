@@ -17,11 +17,12 @@
 // macOS playback backend for AudioDrop's uplink lanes (phone microphone / phone output -> PC).
 //
 // Same contract as the Windows WASAPI renderer: write() is called by the uplink jitter thread
-// with interleaved 16-bit PCM (48 kHz, cfg.channels = 1 or 2), queues into a bounded ring that
-// drops its oldest data when full, and an AUHAL output unit pulls from it on CoreAudio's real-time
-// thread at the device's own pace. AUHAL's client format is float32 interleaved at the device's
-// nominal rate with all of its output channels; a soxr resampler (preallocated, only when the
-// device is not at the source rate) converts to that rate. No allocation happens in the callback.
+// with interleaved 16-bit PCM (48 kHz, cfg.channels = 1 or 2), queues into a bounded lock-free
+// SPSC ring that drops its oldest data when full, and an AUHAL output unit pulls from it on
+// CoreAudio's real-time thread at the device's own pace. AUHAL's client format is float32
+// interleaved at the device's nominal rate with all of its output channels; a soxr resampler
+// (preallocated, only when the device is not at the source rate) converts to that rate. No
+// allocation and no mutex lock happens in the callback; oversized slices are processed in chunks.
 
 #ifdef __APPLE__
 
@@ -152,15 +153,18 @@ public:
         _dev_rate = (int)std::lround(rate);
         _dev_channels = dev_channels;
 
-        // ---- ring buffer (200 ms of source PCM)
-        _ring_cap_frames = (size_t)(_src_rate / 5);
-        {
-            std::lock_guard<std::mutex> lock(_ring_mutex);
-            _ring.assign(_ring_cap_frames * (size_t)_src_channels, 0);
-            _ring_read = 0;
-            _ring_write = 0;
-            _ring_count = 0;
+        // ---- lock-free SPSC ring buffer (200 ms of source PCM). The capture/playback callback
+        // only touches atomic slots and indices; write() (jitter thread) may advance the read
+        // index to drop the oldest frames when full. Slots are atomics so a concurrent overflow
+        // drop can never race a realtime read (worst case is one glitched frame at overflow).
+        const size_t ring_cap = (size_t)(_src_rate / 5);
+        _ring_read.store(0, std::memory_order_relaxed);
+        _ring_write.store(0, std::memory_order_relaxed);
+        _ring = std::make_unique<std::atomic<int16_t>[]>(ring_cap * (size_t)_src_channels);
+        for (size_t i = 0; i < ring_cap * (size_t)_src_channels; i++) {
+            _ring[i].store(0, std::memory_order_relaxed);
         }
+        _ring_cap_frames.store(ring_cap, std::memory_order_release);
 
         // ---- converter state (soxr only when the device is not already at the source rate)
         _resample = _dev_rate != _src_rate;
@@ -176,6 +180,9 @@ public:
                 return false;
             }
         }
+        // Upper bound for one callback chunk; MaximumFramesPerSlice below asks CoreAudio for
+        // slices no larger than this. Larger callbacks are processed in multiple chunks by
+        // render_callback(), so this is a scratch-buffer size, not a truncation limit.
         _max_out_frames = 4096;
         _out_cap_frames = _max_out_frames + 256;
         _in_cap_frames = (size_t)std::ceil((double)_max_out_frames * (double)_src_rate / rate) + 64;
@@ -244,8 +251,13 @@ public:
         }
 
         UInt32 max_frames = (UInt32)_max_out_frames;
-        AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &max_frames,
-                             sizeof(max_frames));
+        const OSStatus mfst = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice,
+                                                   kAudioUnitScope_Global, 0, &max_frames, sizeof(max_frames));
+        if (mfst != noErr) {
+            // Not fatal: render_callback() chunks any larger slice instead of truncating it.
+            spdlog::warn("could not set playback MaximumFramesPerSlice ({}); callbacks will be chunked",
+                         (int)mfst);
+        }
 
         AURenderCallbackStruct cb {};
         cb.inputProc = &render_manager_impl::render_callback;
@@ -291,14 +303,10 @@ public:
             _unit = nullptr;
         }
         release_converter();
-        {
-            std::lock_guard<std::mutex> lock(_ring_mutex);
-            _ring.clear();
-            _ring_cap_frames = 0;
-            _ring_read = 0;
-            _ring_write = 0;
-            _ring_count = 0;
-        }
+        _ring_cap_frames.store(0, std::memory_order_release);
+        _ring.reset();
+        _ring_read.store(0, std::memory_order_relaxed);
+        _ring_write.store(0, std::memory_order_relaxed);
         _pending_frames = 0;
         _in_buf.clear();
         _out_buf.clear();
@@ -315,42 +323,55 @@ public:
         if (!data || bytes < 2) {
             return;
         }
-        const size_t frame_bytes = (size_t)_src_channels * 2;
-        const size_t frames = bytes / frame_bytes;
+        const size_t cap = _ring_cap_frames.load(std::memory_order_acquire);
+        if (cap == 0 || !_ring) {
+            return;
+        }
+        const size_t channels = (size_t)_src_channels;
+        const size_t frame_bytes = channels * 2;
+        size_t frames = bytes / frame_bytes;
         if (frames == 0) {
             return;
         }
         const auto* src = reinterpret_cast<const int16_t*>(data);
-        std::lock_guard<std::mutex> lock(_ring_mutex);
-        if (_ring_cap_frames == 0) {
-            return;
+        if (frames > cap) {
+            // Keep only the newest cap frames: bounded latency, never unbounded growth.
+            src += (frames - cap) * channels;
+            frames = cap;
         }
-        if (frames >= _ring_cap_frames) {
-            // Keep only the newest data: bounded latency, never unbounded growth.
-            std::memcpy(_ring.data(), src + (frames - _ring_cap_frames) * (size_t)_src_channels,
-                        _ring_cap_frames * (size_t)_src_channels * sizeof(int16_t));
-            _ring_read = 0;
-            _ring_write = 0;
-            _ring_count = _ring_cap_frames;
-            return;
+
+        // Ensure room by dropping the oldest queued frames (CAS on the consumer-owned read
+        // index; a concurrent realtime read may advance it too, so retry on mismatch).
+        for (;;) {
+            size_t r = _ring_read.load(std::memory_order_acquire);
+            const size_t w = _ring_write.load(std::memory_order_relaxed);
+            const size_t used = w - r;
+            if (used + frames <= cap) {
+                break;
+            }
+            const size_t drop = used + frames - cap;
+            if (_ring_read.compare_exchange_weak(r, r + drop, std::memory_order_acq_rel,
+                                                 std::memory_order_acquire)) {
+                break;
+            }
         }
-        const size_t free_frames = _ring_cap_frames - _ring_count;
-        if (frames > free_frames) {
-            // Full: drop the oldest frames to make room.
-            const size_t drop = frames - free_frames;
-            _ring_read = (_ring_read + drop) % _ring_cap_frames;
-            _ring_count -= drop;
+
+        const size_t w = _ring_write.load(std::memory_order_relaxed);
+        size_t pos = w % cap;
+        size_t left = frames;
+        while (left > 0) {
+            const size_t n = std::min(left, cap - pos);
+            for (size_t f = 0; f < n; f++) {
+                for (size_t c = 0; c < channels; c++) {
+                    _ring[(pos + f) * channels + c].store(src[f * channels + c],
+                                                          std::memory_order_relaxed);
+                }
+            }
+            src += n * channels;
+            left -= n;
+            pos = 0;
         }
-        const size_t tail = _ring_cap_frames - _ring_write;
-        const size_t first = std::min(frames, tail);
-        std::memcpy(_ring.data() + _ring_write * (size_t)_src_channels, src,
-                    first * (size_t)_src_channels * sizeof(int16_t));
-        if (frames > first) {
-            std::memcpy(_ring.data(), src + first * (size_t)_src_channels,
-                        (frames - first) * (size_t)_src_channels * sizeof(int16_t));
-        }
-        _ring_write = (_ring_write + frames) % _ring_cap_frames;
-        _ring_count += frames;
+        _ring_write.store(w + frames, std::memory_order_release);
     }
 
     std::string get_error() const override
@@ -371,8 +392,17 @@ public:
 
     int buffered_ms() const override
     {
-        std::lock_guard<std::mutex> lock(_ring_mutex);
-        return (int)(_ring_count * 1000 / (size_t)_src_rate);
+        const size_t cap = _ring_cap_frames.load(std::memory_order_acquire);
+        if (cap == 0 || _src_rate <= 0) {
+            return 0;
+        }
+        const size_t w = _ring_write.load(std::memory_order_acquire);
+        const size_t r = _ring_read.load(std::memory_order_acquire);
+        if (w <= r) {
+            return 0;
+        }
+        const size_t frames = std::min(w - r, cap);
+        return (int)(frames * 1000 / (size_t)_src_rate);
     }
 
 private:
@@ -387,13 +417,26 @@ private:
         if (!out) {
             return noErr;
         }
-        if (frames > self->_max_out_frames) {
-            frames = (UInt32)self->_max_out_frames; // defensive; MaximumFramesPerSlice keeps callbacks within this
+        const size_t channels = (size_t)std::max(1, self->_dev_channels);
+        size_t total = (size_t)frames;
+        const size_t byte_cap = (size_t)io->mBuffers[0].mDataByteSize;
+        if (byte_cap > 0) {
+            // Never write past the buffer CoreAudio supplied.
+            total = std::min(total, byte_cap / (channels * sizeof(float)));
         }
-        if (self->_resample) {
-            self->render_resampled(out, frames);
-        } else {
-            self->render_direct(out, frames);
+        // Process in chunks bounded by the preallocated converter scratch buffers. This honors
+        // MaximumFramesPerSlice as a hint without truncating a larger callback; render_direct /
+        // render_resampled zero-fill any underrun inside every chunk.
+        size_t done = 0;
+        while (done < total) {
+            const size_t n = std::min(total - done, self->_max_out_frames);
+            float* chunk = out + done * channels;
+            if (self->_resample) {
+                self->render_resampled(chunk, n);
+            } else {
+                self->render_direct(chunk, n);
+            }
+            done += n;
         }
         return noErr;
     }
@@ -413,25 +456,57 @@ private:
         }
     }
 
+    /** Advances the consumer read index to at least `wanted`, never past the producer's write. */
+    void advance_read(size_t from, size_t consumed)
+    {
+        if (consumed == 0) {
+            return;
+        }
+        size_t expected = from;
+        const size_t wanted = from + consumed;
+        while (!_ring_read.compare_exchange_weak(expected, wanted, std::memory_order_acq_rel,
+                                                 std::memory_order_acquire)) {
+            if (expected >= wanted) {
+                return; // producer already dropped past what we consumed
+            }
+        }
+    }
+
     /** Device rate == source rate: straight int16 -> float32 with channel mapping. */
     void render_direct(float* out, size_t frames)
     {
-        std::lock_guard<std::mutex> lock(_ring_mutex);
+        const size_t cap = _ring_cap_frames.load(std::memory_order_acquire);
+        if (cap == 0 || !_ring) {
+            for (size_t i = 0; i < frames; i++) {
+                store_frame(out, i, 0.0f, 0.0f);
+            }
+            return;
+        }
+        const size_t channels = (size_t)_src_channels;
+        const size_t w = _ring_write.load(std::memory_order_acquire);
+        const size_t r = _ring_read.load(std::memory_order_relaxed);
+        const size_t avail = std::min(w - r, cap);
+        size_t consumed = 0;
+        size_t pos = (r % cap) * channels;
         for (size_t i = 0; i < frames; i++) {
             float l = 0.0f;
-            float r = 0.0f;
-            if (_ring_count > 0) {
-                if (_src_channels == 1) {
-                    l = r = _ring[_ring_read] * (1.0f / 32768.0f);
+            float rv = 0.0f;
+            if (consumed < avail) {
+                if (channels == 1) {
+                    l = rv = _ring[pos].load(std::memory_order_relaxed) * (1.0f / 32768.0f);
                 } else {
-                    l = _ring[_ring_read * 2] * (1.0f / 32768.0f);
-                    r = _ring[_ring_read * 2 + 1] * (1.0f / 32768.0f);
+                    l = _ring[pos].load(std::memory_order_relaxed) * (1.0f / 32768.0f);
+                    rv = _ring[pos + 1].load(std::memory_order_relaxed) * (1.0f / 32768.0f);
                 }
-                _ring_read = (_ring_read + 1) % _ring_cap_frames;
-                _ring_count--;
+                pos += channels;
+                if (pos >= cap * channels) {
+                    pos = 0;
+                }
+                consumed++;
             }
-            store_frame(out, i, l, r);
+            store_frame(out, i, l, rv);
         }
+        advance_read(r, consumed);
     }
 
     /** Device rate != source rate: pull the exact source share from the ring, resample with soxr. */
@@ -444,26 +519,34 @@ private:
         if (in_need > _in_cap_frames) {
             in_need = _in_cap_frames;
         }
-        {
-            std::lock_guard<std::mutex> lock(_ring_mutex);
-            size_t produced = 0;
-            for (; produced < in_need && _ring_count > 0; produced++) {
+        const size_t cap = _ring_cap_frames.load(std::memory_order_acquire);
+        size_t produced = 0;
+        if (cap > 0 && _ring) {
+            const size_t channels = (size_t)_src_channels;
+            const size_t w = _ring_write.load(std::memory_order_acquire);
+            const size_t r = _ring_read.load(std::memory_order_relaxed);
+            const size_t avail = std::min(w - r, cap);
+            size_t pos = (r % cap) * channels;
+            for (; produced < in_need && produced < avail; produced++) {
                 float l;
-                float r;
-                if (_src_channels == 1) {
-                    l = r = _ring[_ring_read] * (1.0f / 32768.0f);
+                float rv;
+                if (channels == 1) {
+                    l = rv = _ring[pos].load(std::memory_order_relaxed) * (1.0f / 32768.0f);
                 } else {
-                    l = _ring[_ring_read * 2] * (1.0f / 32768.0f);
-                    r = _ring[_ring_read * 2 + 1] * (1.0f / 32768.0f);
+                    l = _ring[pos].load(std::memory_order_relaxed) * (1.0f / 32768.0f);
+                    rv = _ring[pos + 1].load(std::memory_order_relaxed) * (1.0f / 32768.0f);
                 }
-                _ring_read = (_ring_read + 1) % _ring_cap_frames;
-                _ring_count--;
+                pos += channels;
+                if (pos >= cap * channels) {
+                    pos = 0;
+                }
                 _in_buf[produced * 2] = l;
-                _in_buf[produced * 2 + 1] = r;
+                _in_buf[produced * 2 + 1] = rv;
             }
-            if (produced < in_need) {
-                std::memset(_in_buf.data() + produced * 2, 0, (in_need - produced) * 2 * sizeof(float));
-            }
+            advance_read(r, produced);
+        }
+        if (produced < in_need) {
+            std::memset(_in_buf.data() + produced * 2, 0, (in_need - produced) * 2 * sizeof(float));
         }
 
         size_t idone = 0;
@@ -532,13 +615,14 @@ private:
     soxr_t _soxr = nullptr;
     std::atomic_bool _opened { false };
 
-    // ---- ring buffer (guarded by _ring_mutex)
-    mutable std::mutex _ring_mutex;
-    std::vector<int16_t> _ring;
-    size_t _ring_cap_frames = 0;
-    size_t _ring_read = 0;
-    size_t _ring_write = 0;
-    size_t _ring_count = 0;
+    // ---- lock-free SPSC ring (producer: write(), consumer: render_callback()). Indices are
+    // monotonically increasing frame counters modulo _ring_cap_frames; capacity is fixed while
+    // open so buffered_ms() can read them without locking.
+    static_assert(std::atomic<int16_t>::is_always_lock_free, "lock-free int16 ring slots required");
+    std::unique_ptr<std::atomic<int16_t>[]> _ring;
+    std::atomic<size_t> _ring_cap_frames { 0 };
+    std::atomic<size_t> _ring_read { 0 };
+    std::atomic<size_t> _ring_write { 0 };
 
     // ---- converter scratch space (callback thread only; allocated in open, freed in close)
     size_t _max_out_frames = 4096;

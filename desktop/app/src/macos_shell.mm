@@ -19,11 +19,15 @@
 #include "macos_shell.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdio>
+#include <fcntl.h>
 #include <functional>
 #include <string>
+#include <sys/file.h>
 #include <thread>
 #include <unistd.h>
 
@@ -105,6 +109,8 @@ static bool g_termination_handled = false;
 static std::function<void()> g_termination_handler;
 static volatile std::sig_atomic_t g_signal_quit = 0;
 static float g_clear_color[3] = { 0.976f, 0.996f, 1.0f };
+static int g_instance_lock_fd = -1;
+static bool g_menu_english = false;
 
 /** macOS 14 deprecates activateIgnoringOtherApps: in favour of the cooperative activate request. */
 static void activate_app()
@@ -213,11 +219,43 @@ static NSOpenGLPixelFormat* create_gl_pixel_format()
 
 namespace platform_mac {
 
+/** Brings a specific running PID's window back (including one hidden with "keep running"). */
+static bool activate_existing_pid(pid_t pid)
+{
+    NSRunningApplication* other = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!other || other.terminated) {
+        return false;
+    }
+    // Target the running copy's own bundle, not ours: the two launches may come from different
+    // paths (e.g. Applications and a mounted DMG) with the same bundle id. LaunchServices delivers
+    // a reopen event, which shows a hidden window through applicationShouldHandleReopen.
+    NSURL* bundle_url = other.bundleURL;
+    if (!bundle_url) {
+        [other activateWithOptions:NSApplicationActivateAllWindows];
+        return true;
+    }
+    NSWorkspaceOpenConfiguration* config = [NSWorkspaceOpenConfiguration configuration];
+    config.activates = YES;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [[NSWorkspace sharedWorkspace]
+        openApplicationAtURL:bundle_url
+               configuration:config
+           completionHandler:^(NSRunningApplication* app, NSError* error) {
+             (void)app;
+             (void)error;
+             dispatch_semaphore_signal(sem);
+           }];
+    // The completion handler runs on an internal queue, not the main thread.
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW,
+                                                   (int64_t)(2 * NSEC_PER_SEC))) != 0) {
+        [other activateWithOptions:NSApplicationActivateAllWindows];
+    }
+    return true;
+}
+
+/** Fallback for a home where the lock file cannot be created: scan running apps by bundle id. */
 static bool handoff_to_running_instance_impl()
 {
-    // Single instance: two copies would fight over the TCP/UDP ports. Hand off to LaunchServices,
-    // which sends the running copy a reopen request (showing a window that was hidden with "keep
-    // running in the background") and brings it to the front; the caller then exits quietly.
     NSString* bundle_id = [[NSBundle mainBundle] bundleIdentifier];
     if (!bundle_id) {
         return false;
@@ -226,30 +264,7 @@ static bool handoff_to_running_instance_impl()
     for (NSRunningApplication* other in
          [NSRunningApplication runningApplicationsWithBundleIdentifier:bundle_id]) {
         if (other.processIdentifier != self_pid && !other.terminated) {
-            // Target the running copy's own bundle, not ours: the two launches may come from
-            // different paths (e.g. Applications and a mounted DMG) with the same bundle id.
-            NSURL* bundle_url = other.bundleURL;
-            if (bundle_url) {
-                NSWorkspaceOpenConfiguration* config = [NSWorkspaceOpenConfiguration configuration];
-                config.activates = YES;
-                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-                [[NSWorkspace sharedWorkspace]
-                    openApplicationAtURL:bundle_url
-                           configuration:config
-                       completionHandler:^(NSRunningApplication* app, NSError* error) {
-                         (void)app;
-                         (void)error;
-                         dispatch_semaphore_signal(sem);
-                       }];
-                // The completion handler runs on an internal queue, not the main thread.
-                if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW,
-                                                               (int64_t)(2 * NSEC_PER_SEC))) != 0) {
-                    [other activateWithOptions:NSApplicationActivateAllWindows];
-                }
-            } else {
-                [other activateWithOptions:NSApplicationActivateAllWindows];
-            }
-            return true;
+            return activate_existing_pid(other.processIdentifier);
         }
     }
     return false;
@@ -258,19 +273,133 @@ static bool handoff_to_running_instance_impl()
 bool handoff_to_running_instance()
 {
     @autoreleasepool {
-        return handoff_to_running_instance_impl();
+        // Two copies would fight over the TCP/UDP ports and both truncate audiodrop.log. An
+        // exclusive flock is race-free (unlike scanning NSRunningApplication twice, which let two
+        // simultaneous launches both see the other and both exit). The lock is held for the whole
+        // process lifetime by keeping g_instance_lock_fd open.
+        const std::string lock_path = config_dir() + "/instance.lock";
+        const int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            return handoff_to_running_instance_impl();
+        }
+        if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            if (::ftruncate(fd, 0) == 0) {
+                const std::string pid_text = std::to_string((long)getpid()) + "\n";
+                const ssize_t ignored = ::write(fd, pid_text.data(), pid_text.size());
+                (void)ignored;
+            }
+            g_instance_lock_fd = fd;
+            return false;
+        }
+        const int err = errno;
+        ::close(fd);
+        if (err != EWOULDBLOCK && err != EAGAIN) {
+            return handoff_to_running_instance_impl();
+        }
+        // Another copy owns the lock. Its PID is written right after acquiring the flock; poll
+        // briefly in case we lost the race to that write, then ask it to show its window.
+        for (int attempt = 0; attempt < 60; ++attempt) {
+            pid_t owner = 0;
+            if (FILE* f = ::fopen(lock_path.c_str(), "r")) {
+                long v = 0;
+                if (::fscanf(f, "%ld", &v) == 1 && v > 0) {
+                    owner = (pid_t)v;
+                }
+                ::fclose(f);
+            }
+            if (owner > 0) {
+                NSRunningApplication* app =
+                    [NSRunningApplication runningApplicationWithProcessIdentifier:owner];
+                if (app && !app.terminated) {
+                    activate_existing_pid(owner);
+                    return true;
+                }
+            }
+            ::usleep(20 * 1000);
+        }
+        // The owner is still starting up (or exited between flock and the PID write): do not
+        // launch a third copy; this process simply exits.
+        return true;
+    }
+}
+
+/** Localized Cocoa main menu. Kept in sync with the in-app language selector. */
+static void build_main_menu()
+{
+    NSApplication* app = [NSApplication sharedApplication];
+    const bool en = g_menu_english;
+    NSMenu* menubar = [[NSMenu alloc] init];
+    NSMenuItem* app_item = [[NSMenuItem alloc] init];
+    [menubar addItem:app_item];
+    NSMenu* app_menu = [[NSMenu alloc] initWithTitle:@"AudioDrop"];
+    [app_menu addItemWithTitle:(en ? @"About AudioDrop" : @"关于 AudioDrop")
+                        action:@selector(orderFrontStandardAboutPanel:)
+                 keyEquivalent:@""];
+    [app_menu addItem:[NSMenuItem separatorItem]];
+    [app_menu addItemWithTitle:(en ? @"Hide AudioDrop" : @"隐藏 AudioDrop")
+                        action:@selector(hide:)
+                 keyEquivalent:@"h"];
+    NSMenuItem* hide_others = [app_menu addItemWithTitle:(en ? @"Hide Others" : @"隐藏其他")
+                                                  action:@selector(hideOtherApplications:)
+                                           keyEquivalent:@"h"];
+    hide_others.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    [app_menu addItemWithTitle:(en ? @"Show All" : @"全部显示")
+                        action:@selector(unhideAllApplications:)
+                 keyEquivalent:@""];
+    [app_menu addItem:[NSMenuItem separatorItem]];
+    [app_menu addItemWithTitle:(en ? @"Quit AudioDrop" : @"退出 AudioDrop")
+                        action:@selector(terminate:)
+                 keyEquivalent:@"q"];
+    app_item.submenu = app_menu;
+
+    NSMenuItem* window_item = [[NSMenuItem alloc] init];
+    [menubar addItem:window_item];
+    NSMenu* window_menu = [[NSMenu alloc] initWithTitle:(en ? @"Window" : @"窗口")];
+    [window_menu addItemWithTitle:(en ? @"Close" : @"关闭")
+                           action:@selector(performClose:)
+                    keyEquivalent:@"w"];
+    [window_menu addItemWithTitle:(en ? @"Minimize" : @"最小化")
+                           action:@selector(performMiniaturize:)
+                    keyEquivalent:@"m"];
+    [window_menu addItemWithTitle:(en ? @"Zoom" : @"缩放")
+                           action:@selector(performZoom:)
+                    keyEquivalent:@""];
+    [window_menu addItem:[NSMenuItem separatorItem]];
+    [window_menu addItemWithTitle:(en ? @"Bring All to Front" : @"前置全部窗口")
+                           action:@selector(arrangeInFront:)
+                    keyEquivalent:@""];
+    window_item.submenu = window_menu;
+    app.mainMenu = menubar;
+    app.windowsMenu = window_menu;
+}
+
+void set_menu_language(bool english)
+{
+    g_menu_english = english;
+    if (g_window) {
+        @autoreleasepool {
+            build_main_menu();
+        }
+    }
+}
+
+void show_error_alert(const std::string& title, const std::string& message)
+{
+    @autoreleasepool {
+        NSApplication* app = [NSApplication sharedApplication];
+        NSAlert* alert = [[NSAlert alloc] init];
+        alert.messageText = [NSString stringWithUTF8String:(title.empty() ? "AudioDrop" : title.c_str())];
+        alert.informativeText = [NSString stringWithUTF8String:message.c_str()];
+        [alert addButtonWithTitle:@"OK"];
+        activate_app();
+        [alert runModal];
+        (void)app;
     }
 }
 
 bool init(int width, int height, const char* title, std::string& err)
 {
     @autoreleasepool {
-        // Also checked at the top of main() before the log is opened; repeated here so init() never
-        // registers a second Dock tile or window if another copy appeared in between.
-        if (handoff_to_running_instance_impl()) {
-            return false;
-        }
-
         NSApplication* app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
 
@@ -292,51 +421,21 @@ bool init(int width, int height, const char* title, std::string& err)
         // Main menu: without one Cmd+Q / Cmd+H do nothing in a hand-built app. There is
         // deliberately no Edit menu: ImGui handles Cmd+C/V/X/A/Z itself, and AppKit items bound to
         // paste:/copy: would find no responder in the ImGui view and beep. The Window menu wires
-        // Cmd+W / Cmd+M to NSWindow's own actions.
-        NSMenu* menubar = [[NSMenu alloc] init];
-        NSMenuItem* app_item = [[NSMenuItem alloc] init];
-        [menubar addItem:app_item];
-        NSMenu* app_menu = [[NSMenu alloc] initWithTitle:@"AudioDrop"];
-        [app_menu addItemWithTitle:@"About AudioDrop"
-                            action:@selector(orderFrontStandardAboutPanel:)
-                     keyEquivalent:@""];
-        [app_menu addItem:[NSMenuItem separatorItem]];
-        [app_menu addItemWithTitle:@"Hide AudioDrop" action:@selector(hide:) keyEquivalent:@"h"];
-        NSMenuItem* hide_others = [app_menu addItemWithTitle:@"Hide Others"
-                                                      action:@selector(hideOtherApplications:)
-                                               keyEquivalent:@"h"];
-        hide_others.keyEquivalentModifierMask =
-            NSEventModifierFlagCommand | NSEventModifierFlagOption;
-        [app_menu addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
-        [app_menu addItem:[NSMenuItem separatorItem]];
-        [app_menu addItemWithTitle:@"Quit AudioDrop" action:@selector(terminate:) keyEquivalent:@"q"];
-        app_item.submenu = app_menu;
-
-        NSMenuItem* window_item = [[NSMenuItem alloc] init];
-        [menubar addItem:window_item];
-        NSMenu* window_menu = [[NSMenu alloc] initWithTitle:@"Window"];
-        [window_menu addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"w"];
-        [window_menu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
-        [window_menu addItemWithTitle:@"Zoom" action:@selector(performZoom:) keyEquivalent:@""];
-        [window_menu addItem:[NSMenuItem separatorItem]];
-        [window_menu addItemWithTitle:@"Bring All to Front"
-                               action:@selector(arrangeInFront:)
-                        keyEquivalent:@""];
-        window_item.submenu = window_menu;
-        app.mainMenu = menubar;
-        app.windowsMenu = window_menu;
+        // Cmd+W / Cmd+M to NSWindow's own actions. Rebuilt when the in-app language changes.
+        build_main_menu();
 
         [app finishLaunching];
 
+        // A Metal device whose command queue cannot be created is unusable; fall through to the
+        // OpenGL 3.2 path instead of aborting startup (VM / virtual GPU edge cases).
         g_device = MTLCreateSystemDefaultDevice();
-        g_use_metal = g_device != nil;
-        if (g_use_metal) {
+        if (g_device) {
             g_queue = [g_device newCommandQueue];
             if (!g_queue) {
-                err = "could not create a Metal command queue";
-                return false;
+                g_device = nil;
             }
         }
+        g_use_metal = g_device != nil && g_queue != nil;
 
         // Minimum content size: below 680x430 pt (820x520 at the old 0.85 scale) the source chips
         // and card rows get cramped.
@@ -378,6 +477,28 @@ bool init(int width, int height, const char* title, std::string& err)
             [g_window center];
         }
         [g_window setFrameAutosaveName:kFrameAutosaveName];
+        // A restored frame may come from a larger display or an older layout: enforce the minimum
+        // content size and keep the whole frame inside the current screen's visible area.
+        if (NSScreen* screen = g_window.screen ?: [NSScreen mainScreen]) {
+            const NSRect visible = screen.visibleFrame;
+            const NSRect min_frame =
+                [NSWindow frameRectForContentRect:NSMakeRect(0, 0, kMinContentW, kMinContentH)
+                                        styleMask:style];
+            NSRect frame = g_window.frame;
+            frame.size.width = std::max(frame.size.width, min_frame.size.width);
+            frame.size.height = std::max(frame.size.height, min_frame.size.height);
+            frame.size.width = std::min(frame.size.width, visible.size.width);
+            frame.size.height = std::min(frame.size.height, visible.size.height);
+            frame.origin.x = std::max(visible.origin.x,
+                                      std::min(frame.origin.x, visible.origin.x + visible.size.width -
+                                                                   frame.size.width));
+            frame.origin.y = std::max(visible.origin.y,
+                                      std::min(frame.origin.y, visible.origin.y + visible.size.height -
+                                                                   frame.size.height));
+            if (!NSEqualRects(frame, g_window.frame)) {
+                [g_window setFrame:frame display:NO];
+            }
+        }
 
         const NSRect view_frame = NSMakeRect(0, 0, content_rect.size.width, content_rect.size.height);
         if (g_use_metal) {
@@ -388,30 +509,36 @@ bool init(int width, int height, const char* title, std::string& err)
             metal_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
             metal_view.wantsLayer = YES;
             CALayer* backing = metal_view.layer;
-            if (![backing isKindOfClass:[CAMetalLayer class]]) {
-                err = "could not create a Metal layer";
-                return false;
+            if ([backing isKindOfClass:[CAMetalLayer class]]) {
+                CAMetalLayer* layer = (CAMetalLayer*)backing;
+                layer.device = g_device;
+                layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                layer.framebufferOnly = YES;
+                layer.opaque = YES;
+                layer.allowsNextDrawableTimeout = YES;
+                layer.displaySyncEnabled = YES;
+                layer.contentsScale = g_window.backingScaleFactor;
+                // Shaders write sRGB-encoded values into a BGRA8Unorm texture; tag the drawable as
+                // sRGB so Core Animation maps the colours correctly on wide-gamut (P3) displays.
+                CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                if (srgb) {
+                    layer.colorspace = srgb;
+                    CGColorSpaceRelease(srgb);
+                }
+                g_layer = layer;
+                g_view = metal_view;
+            } else {
+                // AppKit did not hand back a CAMetalLayer: use the OpenGL fallback below rather
+                // than refusing to start.
+                g_use_metal = false;
+                g_device = nil;
+                g_queue = nil;
+                g_layer = nil;
             }
-            CAMetalLayer* layer = (CAMetalLayer*)backing;
-            layer.device = g_device;
-            layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-            layer.framebufferOnly = YES;
-            layer.opaque = YES;
-            layer.allowsNextDrawableTimeout = YES;
-            layer.displaySyncEnabled = YES;
-            layer.contentsScale = g_window.backingScaleFactor;
-            // Shaders write sRGB-encoded values into a BGRA8Unorm texture; tag the drawable as sRGB
-            // so Core Animation maps the colours correctly on wide-gamut (P3) displays.
-            CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            if (srgb) {
-                layer.colorspace = srgb;
-                CGColorSpaceRelease(srgb);
-            }
-            g_layer = layer;
-            g_view = metal_view;
-        } else {
-            // No Metal device (e.g. a VMware / virtual GPU): fall back to OpenGL 3.2 Core, which
-            // macOS provides through the Apple Software Renderer even without a Metal GPU.
+        }
+        if (!g_use_metal) {
+            // No usable Metal device/layer (e.g. a VMware / virtual GPU): fall back to OpenGL 3.2
+            // Core, which macOS provides through the Apple Software Renderer even without Metal.
             NSOpenGLPixelFormat* pf = create_gl_pixel_format();
             if (!pf) {
                 err = "neither Metal nor OpenGL 3.2 is available on this Mac";
@@ -693,55 +820,104 @@ std::string config_dir()
     }
 }
 
-static std::string font_file_for_name(NSString* name)
+/** Index of the face named `postscript_name` inside a .ttc/.ttf at `url` (0 if not found). */
+static int font_face_index(NSURL* url, NSString* postscript_name)
 {
+    if (!url || !postscript_name) {
+        return 0;
+    }
+    CFArrayRef descs = CTFontManagerCreateFontDescriptorsFromURL((__bridge CFURLRef)url);
+    if (!descs) {
+        return 0;
+    }
+    int found = 0;
+    const CFIndex count = CFArrayGetCount(descs);
+    for (CFIndex i = 0; i < count; i++) {
+        CTFontDescriptorRef desc = (CTFontDescriptorRef)CFArrayGetValueAtIndex(descs, i);
+        CFTypeRef attr = CTFontDescriptorCopyAttribute(desc, kCTFontNameAttribute);
+        if (!attr) {
+            continue;
+        }
+        NSString* desc_name = (__bridge NSString*)attr;
+        const bool match = [desc_name caseInsensitiveCompare:postscript_name] == NSOrderedSame;
+        CFRelease(attr);
+        if (match) {
+            found = (int)i;
+            break;
+        }
+    }
+    CFRelease(descs);
+    return found;
+}
+
+static UiFont font_for_name(NSString* name)
+{
+    UiFont out;
     CTFontRef font = CTFontCreateWithName((__bridge CFStringRef)name, 12.0, NULL);
     if (!font) {
-        return {};
+        return out;
     }
+    CFStringRef ps_ref = CTFontCopyPostScriptName(font);
     CFTypeRef attr = CTFontCopyAttribute(font, kCTFontURLAttribute);
     CFRelease(font);
     if (!attr) {
-        return {};
+        if (ps_ref) {
+            CFRelease(ps_ref);
+        }
+        return out;
     }
-    CFURLRef url = (CFURLRef)attr;
-    NSString* path = [(__bridge NSURL*)url path];
-    std::string out;
+    NSURL* url = (__bridge NSURL*)attr;
+    NSString* path = [url path];
     if (path && [[NSFileManager defaultManager] fileExistsAtPath:path] && path.UTF8String) {
-        out = path.UTF8String;
+        out.path = path.UTF8String;
+        if (ps_ref) {
+            out.face_index = font_face_index(url, (__bridge NSString*)ps_ref);
+        }
     }
-    CFRelease(url);
+    if (ps_ref) {
+        CFRelease(ps_ref);
+    }
+    CFRelease(attr);
     return out;
 }
 
-std::string resolve_ui_font()
+UiFont resolve_ui_font()
 {
     @autoreleasepool {
-        // Ask CoreText for the actual font file: the PingFang / Hiragino file names and locations
-        // changed across macOS releases, PostScript names did not.
+        // Ask CoreText for the actual font file and face: the PingFang / Hiragino file names and
+        // locations changed across macOS releases, and the .ttc collections hold several regional
+        // faces (face 0 of PingFang.ttc is Hong Kong, not Simplified Chinese).
         NSArray<NSString*>* names = @[
             @"PingFangSC-Regular", @"PingFangSC-Medium", @"HiraginoSansGB-W3", @"STHeitiSC-Medium",
             @"STHeitiSC-Light"
         ];
         for (NSString* name in names) {
-            std::string p = font_file_for_name(name);
-            if (!p.empty()) {
-                return p;
+            UiFont f = font_for_name(name);
+            if (!f.path.empty()) {
+                return f;
             }
         }
-        NSArray<NSString*>* paths = @[
-            @"/System/Library/Fonts/PingFang.ttc",
-            @"/System/Library/Fonts/Hiragino Sans GB.ttc",
-            @"/System/Library/Fonts/STHeiti Medium.ttc",
-            @"/System/Library/Fonts/STHeiti Light.ttc",
-            @"/System/Library/Fonts/Supplemental/Songti.ttc",
-            @"/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-            @"/Library/Fonts/Arial Unicode.ttf"
-        ];
+        struct PathFace {
+            const char* path;
+            int face;
+        };
+        static const PathFace paths[] = {
+            { "/System/Library/Fonts/PingFang.ttc", 3 },
+            { "/System/Library/Fonts/Hiragino Sans GB.ttc", 0 },
+            { "/System/Library/Fonts/STHeiti Medium.ttc", 1 },
+            { "/System/Library/Fonts/STHeiti Light.ttc", 1 },
+            { "/System/Library/Fonts/Supplemental/Songti.ttc", 0 },
+            { "/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0 },
+            { "/Library/Fonts/Arial Unicode.ttf", 0 },
+        };
         NSFileManager* fm = [NSFileManager defaultManager];
-        for (NSString* p in paths) {
-            if ([fm fileExistsAtPath:p] && p.UTF8String) {
-                return std::string(p.UTF8String);
+        for (const PathFace& pf : paths) {
+            NSString* p = [NSString stringWithUTF8String:pf.path];
+            if (p && [fm fileExistsAtPath:p]) {
+                UiFont out;
+                out.path = pf.path;
+                out.face_index = pf.face;
+                return out;
             }
         }
         return {};

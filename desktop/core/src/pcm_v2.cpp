@@ -195,7 +195,21 @@ bool framer::configure(const native_format& native, int out_rate, int out_channe
         return false;
     }
     _cb = std::move(cb);
-    _carry.reserve((size_t)_frame_bytes * 4);
+    // Pre-size every buffer push() can touch: the microphone callback runs on CoreAudio's
+    // realtime thread, so its normal slice path must never resize a vector or create a soxr
+    // handle. 32768 input frames (~0.68 s at 48 kHz) is far beyond any audio slice (slices are
+    // typically 128-1024 frames; the mic backend requests MaximumFramesPerSlice 8192); an
+    // unusually huge push still grows safely instead of being rejected.
+    constexpr size_t kPreallocInFrames = 32768;
+    const size_t out_reserve_frames =
+        (size_t)std::ceil((double)kPreallocInFrames *
+                          std::max(1.0, (double)_out_rate / (double)_in_rate)) +
+        8192;
+    _carry.reserve(kPreallocInFrames * (size_t)_out_channels * (size_t)_out_bytes +
+                   (size_t)_frame_bytes * 4);
+    _carry_read = 0;
+    _f32_in.reserve(kPreallocInFrames * 2);
+    _f32_out.reserve(out_reserve_frames * 2);
     _seq = 0;
     _ts = 0;
     _first_frame = true;
@@ -214,6 +228,17 @@ bool framer::configure(const native_format& native, int out_rate, int out_channe
         }
     } else {
         _opus_enc.reset();
+    }
+    // Create the resampler here (control thread) whenever this configuration will need one.
+    // push() still calls ensure_resampler() for drift/rate changes, but the usual v2 path never
+    // enters soxr_create/delete on the audio thread.
+    const int initial_drift = _drift_ppm.load(std::memory_order_relaxed);
+    const bool need_resample = _adaptive_drift.load(std::memory_order_relaxed) ||
+                               !(_in_rate == _out_rate && initial_drift == 0);
+    if (need_resample && !ensure_resampler(initial_drift)) {
+        _soxr.reset();
+        _opus_enc.reset();
+        return false;
     }
     return true;
 }
@@ -255,6 +280,7 @@ void framer::reset()
     _first_frame = true;
     _opus_errors = 0;
     _carry.clear();
+    _carry_read = 0;
     _soxr.reset();
     _resampler_in_rate = 0.0;
     _resampler_vr = false;
@@ -545,9 +571,10 @@ void framer::push(const uint8_t* data, size_t bytes, bool silent)
         }
     }
 
-    // ---- Drain the carry into whole frames.
-    while (_carry.size() >= (size_t)_frame_bytes) {
-        const auto* pcm_bytes = _carry.data();
+    // ---- Drain the carry into whole frames. Frames are consumed with a read index and the
+    // remaining tail is compacted once per push(): no erase/memmove per frame on this path.
+    while (_carry.size() - _carry_read >= (size_t)_frame_bytes) {
+        const auto* pcm_bytes = _carry.data() + _carry_read;
         const auto* pcm16 = reinterpret_cast<const int16_t*>(pcm_bytes);
         if (_opus) {
             if (_opus_enc) {
@@ -574,7 +601,17 @@ void framer::push(const uint8_t* data, size_t bytes, bool silent)
             }
             emit_frame(pcm_bytes, (size_t)_frame_bytes, pcm_bytes, (size_t)_frame_bytes, flags);
         }
-        _carry.erase(_carry.begin(), _carry.begin() + _frame_bytes);
+        _carry_read += (size_t)_frame_bytes;
+    }
+    if (_carry_read > 0) {
+        const size_t remain = _carry.size() - _carry_read;
+        if (remain == 0) {
+            _carry.clear();
+        } else {
+            std::memmove(_carry.data(), _carry.data() + _carry_read, remain);
+            _carry.resize(remain);
+        }
+        _carry_read = 0;
     }
 }
 

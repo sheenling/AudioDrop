@@ -172,10 +172,16 @@ JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 echo ">> building ($JOBS jobs)"
 "$CMAKE_BIN" --build "$BUILD_DIR" --config Release --parallel "$JOBS"
 
-if [[ -x "$BUILD_DIR/pcm_v2_test" ]]; then
-  echo ">> running unit tests"
-  "$BUILD_DIR/pcm_v2_test"
+TEST_BIN="$BUILD_DIR/pcm_v2_test"
+if [[ ! -x "$TEST_BIN" && -x "$BUILD_DIR/Release/pcm_v2_test" ]]; then
+  TEST_BIN="$BUILD_DIR/Release/pcm_v2_test"
 fi
+if [[ ! -x "$TEST_BIN" ]]; then
+  echo "pcm_v2_test binary not found under $BUILD_DIR; refusing to package untested code." >&2
+  exit 1
+fi
+echo ">> running unit tests ($TEST_BIN)"
+"$TEST_BIN"
 
 APP="$BUILD_DIR/AudioDrop.app"
 if [[ ! -d "$APP" ]]; then
@@ -195,6 +201,20 @@ chmod 755 "$APP/Contents/MacOS/"*
 echo ">> ad-hoc signing"
 codesign --force --deep --sign - --timestamp=none "$APP"
 codesign --verify --verbose=2 "$APP"
+
+# ---- post-package sanity checks -------------------------------------------------------------
+plutil -lint "$APP/Contents/Info.plist"
+MIN_OS="$(/usr/bin/otool -l "$APP/Contents/MacOS/AudioDrop" | awk '/LC_BUILD_VERSION/{seen=1} seen && /minos/{print $2; exit}')"
+if [[ "$MIN_OS" != "$DEPLOYMENT_TARGET" ]]; then
+  echo "unexpected LC_BUILD_VERSION minos '$MIN_OS' (expected $DEPLOYMENT_TARGET)" >&2
+  exit 1
+fi
+if /usr/bin/otool -L "$APP/Contents/MacOS/AudioDrop" | grep -Eq '/(opt/homebrew|usr/local/(opt|Cellar))/'; then
+  echo "non-system (Homebrew) dylib dependency found; the DMG would not be portable:" >&2
+  /usr/bin/otool -L "$APP/Contents/MacOS/AudioDrop" >&2
+  exit 1
+fi
+echo ">> checks: plutil OK, minos $MIN_OS, no Homebrew dylib dependencies"
 
 mkdir -p "$ROOT_DIR/dist"
 

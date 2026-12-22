@@ -62,9 +62,14 @@ static int g_height = 720;
 static bool g_quit = false;
 
 static ImFont* g_font_body = nullptr;
-static ImFont* g_font_small = nullptr;
 static ImFont* g_font_h1 = nullptr;
 static float g_scale = 1.0f;
+
+#ifdef _WIN32
+#define AD_PC_LABEL "PC"
+#else
+#define AD_PC_LABEL "Mac"
+#endif
 
 #ifdef _WIN32
 // ---------------------------------------------------------------- tray
@@ -262,8 +267,9 @@ static ImVec2 sz(float w, float h)
 // Palette: Radix light scale — slate for neutrals, teal for the accent, sky for the tinted
 // surfaces. Light and cool on purpose: the previous near-black theme read as heavy for an app
 // that mostly sits in the background streaming audio.
-// Contrast against the white card (#ffffff): text 15.5:1, muted 5.9:1, dim 3.0:1 (decorative
-// only), accent text 4.9:1, white on teal-9 3.4:1 (large text / buttons only).
+// Contrast against the white card (#ffffff): text 15.5:1, muted 5.9:1, dim 3.3:1 (decorative
+// only — never for labels the user has to read), accent text 10.9:1 on the soft teal tint,
+// white on teal-11 5.0:1 (AA for normal text).
 static const ImVec4 kCanvas = rgb(249, 254, 255);      // sky1   — app background (a hint of blue)
 static const ImVec4 kSidebar = rgb(241, 250, 253);     // sky2   — nav rail
 static const ImVec4 kCard = rgb(255, 255, 255);        // white  — card surface
@@ -277,7 +283,7 @@ static const ImVec4 kDim = rgb(139, 141, 152);         // slate9
 static const ImVec4 kAccent = rgb(18, 165, 148);       // teal9  — accent marks, sliders, focus
 static const ImVec4 kAccentHi = rgb(13, 155, 138);     // teal10 — hover
 static const ImVec4 kAccentSoft = rgb(224, 248, 243);  // teal3  — selected nav pill
-static const ImVec4 kAccentText = rgb(0, 133, 115);    // teal11
+static const ImVec4 kAccentText = rgb(13, 61, 56);     // deep teal — 10.9:1 on kAccentSoft
 static const ImVec4 kGreen = rgb(0, 133, 115);         // teal11 — running status dot
 static const ImVec4 kRed = rgb(206, 44, 49);           // red11
 static const ImVec4 kRedHi = rgb(190, 34, 39);         // red12-ish, hover
@@ -434,9 +440,9 @@ static void load_config()
     }
 }
 
-static void save_config()
+static std::string serialize_config()
 {
-    std::ofstream out(config_path(), std::ios::trunc);
+    std::ostringstream out;
     out << "page=" << g_set.page << "\n";
     out << "endpoint=" << g_set.endpoint_id << "\n";
     out << "encoding=" << g_set.encoding << "\n";
@@ -458,6 +464,37 @@ static void save_config()
     out << "uplink_mic_gain=" << g_set.uplink_mic_gain << "\n";
     out << "uplink_out_volume=" << g_set.uplink_out_volume << "\n";
     out << "uplink_out_gain=" << g_set.uplink_out_gain << "\n";
+    return out.str();
+}
+
+static void save_config()
+{
+    const std::string body = serialize_config();
+#ifdef _WIN32
+    std::ofstream out(config_path(), std::ios::trunc);
+    out << body;
+#else
+    // Write a sibling temp file and rename it over settings.ini: a crash or full disk mid-write
+    // can no longer leave a truncated config that loses every setting on the next launch.
+    const std::string target = config_path();
+    const std::string tmp = target + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc | std::ios::binary);
+        if (!out) {
+            return;
+        }
+        out << body;
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            std::remove(tmp.c_str());
+            return;
+        }
+    }
+    if (std::rename(tmp.c_str(), target.c_str()) != 0) {
+        std::remove(tmp.c_str());
+    }
+#endif
 }
 
 static void log_level_apply()
@@ -689,14 +726,12 @@ static void load_fonts(float scale)
         0x2000, 0x206F, // general punctuation (… ‘ ’)
         0x2190, 0x21FF, // arrows (→ ←)
         0x25A0, 0x25FF, // geometric shapes (● ○ ▶)
+        0x2600, 0x26FF, // misc symbols (★ ⚠)
         0x3000, 0x30FF, // CJK punctuation + kana
         0x4E00, 0x9FA5, // CJK ideographs
         0xFF00, 0xFFEF, // fullwidth forms
         0,
     };
-
-    ImFontConfig cfg;
-    cfg.FontDataOwnedByAtlas = true;
 
 #ifdef _WIN32
     const char* candidates[] = {
@@ -704,53 +739,49 @@ static void load_fonts(float scale)
         "C:\\Windows\\Fonts\\msyh.ttf",
         "C:\\Windows\\Fonts\\simhei.ttf",
     };
+    const int candidate_faces[] = { 0, 0, 0 };
 #else
-    // macOS ships PingFang / Hiragino / STHeiti; the shell resolves the real file via CoreText.
-    // At least one .ttc candidate is always present on a stock install.
-    const std::string mac_font = platform_mac::resolve_ui_font();
+    // macOS .ttc collections hold several regional faces: PingFang.ttc face 0 is Hong Kong and
+    // face 3 is Simplified Chinese; STHeiti Medium face 0 is Traditional and face 1 Simplified.
+    // Loading face 0 made 稳/远/迟 render as '?'. The shell resolves both path and face index
+    // through CoreText; the fallback paths carry their known SC face indices.
+    const platform_mac::UiFont mac_font = platform_mac::resolve_ui_font();
     const char* candidates[] = {
-        mac_font.c_str(),
+        mac_font.path.empty() ? "" : mac_font.path.c_str(),
         "/System/Library/Fonts/PingFang.ttc",
         "/System/Library/Fonts/Hiragino Sans GB.ttc",
         "/System/Library/Fonts/STHeiti Medium.ttc",
         "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
         "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
     };
+    const int candidate_faces[] = { mac_font.face_index, 3, 0, 1, 1, 0, 0, 0 };
 #endif
 
-    g_font_body = nullptr;
-    for (const char* path : candidates) {
-        g_font_body = io.Fonts->AddFontFromFileTTF(path, 15.5f * scale, &cfg, ranges);
-        if (g_font_body) {
-            break;
+    auto load = [&](float px) -> ImFont* {
+        for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+            if (!candidates[i] || !candidates[i][0]) {
+                continue;
+            }
+            ImFontConfig cfg;
+            cfg.FontDataOwnedByAtlas = true;
+            cfg.FontNo = candidate_faces[i];
+            if (ImFont* f = io.Fonts->AddFontFromFileTTF(candidates[i], px, &cfg, ranges)) {
+                return f;
+            }
         }
-    }
+        return nullptr;
+    };
+
+    g_font_body = load(15.5f * scale);
     if (!g_font_body) {
         g_font_body = io.Fonts->AddFontDefault();
     }
-
-    g_font_small = nullptr;
-    for (const char* path : candidates) {
-        g_font_small = io.Fonts->AddFontFromFileTTF(path, 13.0f * scale, &cfg, ranges);
-        if (g_font_small) {
-            break;
-        }
-    }
-    if (!g_font_small) {
-        g_font_small = g_font_body;
-    }
-
-    g_font_h1 = nullptr;
-    for (const char* path : candidates) {
-        g_font_h1 = io.Fonts->AddFontFromFileTTF(path, 23.0f * scale, &cfg, ranges);
-        if (g_font_h1) {
-            break;
-        }
-    }
+    g_font_h1 = load(23.0f * scale);
     if (!g_font_h1) {
         g_font_h1 = g_font_body;
     }
-
     io.FontDefault = g_font_body;
 }
 
@@ -806,9 +837,8 @@ static void apply_style(float scale)
     c[ImGuiCol_CheckboxSelectedBg] = kBtn;             // teal11 fill
     c[ImGuiCol_SliderGrab] = kAccent;
     c[ImGuiCol_SliderGrabActive] = kAccentHi;
-    // Keyboard-nav highlight draws a fat rectangle over whole widgets; only show it on the pages
-    // where it actually means something, never as a hover effect.
-    c[ImGuiCol_NavHighlight] = ImVec4(0, 0, 0, 0);
+    // Keyboard navigation needs a visible focus cursor; hiding it left arrow/Tab focus invisible.
+    c[ImGuiCol_NavHighlight] = kAccent;
     c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
     c[ImGuiCol_ScrollbarGrab] = rgb(205, 206, 214);    // slate7
     c[ImGuiCol_ScrollbarGrabHovered] = rgb(185, 187, 198); // slate8
@@ -817,6 +847,11 @@ static void apply_style(float scale)
     c[ImGuiCol_TableBorderStrong] = kBorderHi;
 
     s.ScaleAllSizes(scale);
+    // ScaleAllSizes truncates 1 * 0.84 to 0. Restore hairline borders so cards, inputs,
+    // buttons, chips and the sidebar keep their edges at compact Mac scales.
+    s.ChildBorderSize = 1.0f;
+    s.FrameBorderSize = 1.0f;
+    s.PopupBorderSize = 1.0f;
 }
 
 // ---------------------------------------------------------------- widgets
@@ -1168,10 +1203,20 @@ static float button_width(const char* label)
     return ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2.0f;
 }
 
+// Width that shows the longest combo entry (plus the arrow) without clipping, capped to the row.
+static float combo_width(const char* const* items, int count, float min_w)
+{
+    float w = min_w * g_scale;
+    for (int i = 0; i < count; i++) {
+        w = std::max(w, ImGui::CalcTextSize(items[i]).x + ImGui::GetFrameHeight() + sc(10));
+    }
+    return std::min(w, std::max(sc(120), ImGui::GetContentRegionAvail().x));
+}
+
 static void stat_block(const char* label, const std::string& value, const char* hint)
 {
     ImGui::BeginGroup();
-    ImGui::PushStyleColor(ImGuiCol_Text, kDim);
+    ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
     ImGui::TextUnformatted(label);
     ImGui::PopStyleColor();
     ImGui::PushFont(g_font_h1);
@@ -1236,7 +1281,7 @@ static const char* sound_settings_label()
 static void page_status()
 {
     page_header(T("状态", "Status"), T("电脑端把声音送给手机，手机只负责解码和放出来。",
-                                       "The PC sends audio; the phone only decodes and plays it."));
+                                       AD_PC_LABEL " sends audio; the phone only decodes and plays it."));
 
     const bool running = is_running();
     const std::string cap_err = capture_error();
@@ -1245,14 +1290,13 @@ static void page_status()
 
     card_begin("##status");
     {
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
         const float avail = ImGui::GetContentRegionAvail().x;
         const float btn_w = 132.0f * g_scale;
         const float btn_h = 44.0f * g_scale;
 
         ImGui::BeginGroup();
-        // Every line of this column has to wrap clear of the Start/Stop button: at the 900 px
-        // window minimum "Pick a source and a bind address, then start" is wider than the free
-        // space and ran underneath the button.
+        // Every line of this column wraps clear of the Start/Stop button.
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + avail - btn_w - sc(18));
         ImGui::PushFont(g_font_h1);
         // Amber dot when the socket is up but capture stopped: "running" would be a lie, "stopped"
@@ -1283,15 +1327,18 @@ static void page_status()
         }
         ImGui::PopStyleColor();
 
-        ImGui::PushStyleColor(ImGuiCol_Text, kDim);
+        ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
         snprintf(line, sizeof(line), T("音源  %s", "Source  %s"), display_source_label().c_str());
         ImGui::TextUnformatted(line);
         ImGui::PopStyleColor();
         ImGui::PopTextWrapPos();
         ImGui::EndGroup();
+        const float text_bottom = ImGui::GetCursorScreenPos().y;
 
-        ImGui::SameLine(avail - btn_w);
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.0f * g_scale);
+        // Pin the button to the card's right edge using screen coordinates (SameLine(avail - w)
+        // is window-local and sat 20*g left of the edge), then reserve the whole row so the card
+        // grows to the taller of text and button.
+        ImGui::SetCursorScreenPos(ImVec2(origin.x + avail - btn_w, origin.y + 6.0f * g_scale));
         if (capture_dead) {
             // Capture died under a live socket; a plain Stop would leave nothing playing, so offer
             // the one action that actually helps.
@@ -1308,6 +1355,11 @@ static void page_status()
                 server_start();
             }
         }
+        const float button_bottom = ImGui::GetCursorScreenPos().y;
+        const float row_h =
+            std::max(text_bottom, button_bottom) - origin.y - ImGui::GetStyle().ItemSpacing.y;
+        ImGui::SetCursorScreenPos(origin);
+        ImGui::Dummy(ImVec2(avail, std::max(0.0f, row_h)));
     }
     card_end();
 
@@ -1345,7 +1397,7 @@ static void page_status()
     card_title(T("手机端填这个地址", "Type this address on the phone"));
     const std::string addr = dial_address();
     ImGui::PushFont(g_font_h1);
-    ImGui::Text("%s:%d", addr.empty() ? T("电脑的局域网 IP", "PC LAN IP") : addr.c_str(), display_port());
+    ImGui::Text("%s:%d", addr.empty() ? T("电脑的局域网 IP", AD_PC_LABEL " LAN IP") : addr.c_str(), display_port());
     ImGui::PopFont();
     ImGui::SameLine(0, sc(14));
     if (ImGui::Button(T("复制", "Copy"), sz(72, 32))) {
@@ -1356,7 +1408,9 @@ static void page_status()
     // minimum "Change the adapter on the Link page" ran past the card's right edge.
     ImGui::SameLine(0, sc(14));
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
-    muted(T("换网卡在「链路」页里选", "Change the adapter on the Link page"));
+    ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+    ImGui::TextUnformatted(T("换网卡在「链路」页里选", "Change the adapter on the Link page"));
+    ImGui::PopStyleColor();
     ImGui::PopTextWrapPos();
     card_end();
 
@@ -1377,7 +1431,7 @@ static void page_status()
                          "注入：把电脑声音变成手机的麦克风，微信/QQ/游戏里对方听到的就是电脑声音。\n"
                          "两种模式共用同一份数据，不会多解码一次。",
                          "Playback: the phone acts as a player, sound comes out of its speaker or headset.\n"
-                         "Injection: the PC audio becomes the phone microphone, so WeChat / QQ / games hear the PC.\n"
+                         "Injection: the " AD_PC_LABEL " audio becomes the phone microphone, so WeChat / QQ / games hear the " AD_PC_LABEL ".\n"
                          "Both modes use the same decoded stream."));
     ImGui::PopStyleColor();
     card_end();
@@ -1392,7 +1446,7 @@ static void page_status()
 static void page_send()
 {
     page_header(T("发送", "Send"), T("电脑的声音送到手机：采集什么、走哪条链路。",
-                                      "PC sound to the phone: what to capture and how it travels."));
+                                      AD_PC_LABEL " sound to the phone: what to capture and how it travels."));
 
     card_begin("##source");
     card_title(T("采集来源", "Capture source"));
@@ -1400,12 +1454,12 @@ static void page_send()
     // minimum, so the second chip ran under the right border and the page grew a scrollbar.
     {
         const float seg_w = (ImGui::GetContentRegionAvail().x - sc(8)) * 0.5f;
-        if (segment_button(T("电脑输出 · 系统声音", "PC output \u00b7 system"), g_set.source_kind == 0,
+        if (segment_button(T("电脑输出 · 系统声音", AD_PC_LABEL " output \u00b7 system"), g_set.source_kind == 0,
                            ImVec2(seg_w, sc(40)))) {
             set_source_kind(0);
         }
         ImGui::SameLine(0, sc(8));
-        if (segment_button(T("电脑输入 · 麦克风", "PC input \u00b7 microphone"), g_set.source_kind == 1,
+        if (segment_button(T("电脑输入 · 麦克风", AD_PC_LABEL " input \u00b7 microphone"), g_set.source_kind == 1,
                            ImVec2(seg_w, sc(40)))) {
             set_source_kind(1);
         }
@@ -1432,9 +1486,9 @@ static void page_send()
         load_endpoints();
     }
     muted(g_set.source_kind == 1 ? T("把电脑的麦克风/声卡输入送给手机（相当于远程麦克风）。",
-                                     "Sends the PC microphone / line-in to the phone (a remote mic).")
+                                     "Sends the " AD_PC_LABEL " microphone / line-in to the phone (a remote mic).")
                                  : T("把电脑正在播放的声音送给手机，手机听不到的也能送。",
-                                     "Sends what the PC is playing, even if you cannot hear it."));
+                                     "Sends what the " AD_PC_LABEL " is playing, even if you cannot hear it."));
     if (endpoint_stale()) {
         ImGui::PushStyleColor(ImGuiCol_Text, kDangerText);
         ImGui::TextWrapped("%s", T("已保存的设备当前不可用：启动会失败，请重新选择或点「刷新」。",
@@ -1454,7 +1508,7 @@ static void page_send()
     muted(T("发送格式为 48000 Hz / 立体声；电脑按设备原生混音格式采集后转换为所选位深发送。"
             "默认 16-bit 时手机端零转换直写；8-bit 省带宽但底噪明显；24/32-bit/float 用于调试/兼容，"
             "手机会转回 16-bit 播放，帧长自动缩短以避免 UDP 分片。",
-            "The send format is 48000 Hz / stereo; the PC captures the device's native mix format "
+            "The send format is 48000 Hz / stereo; the " AD_PC_LABEL " captures the device's native mix format "
             "and converts it to the selected bit depth. At the default 16-bit the phone writes it "
             "with zero conversion; 8-bit saves bandwidth but is audibly noisy; 24/32-bit/float are "
             "debug/compat options (the phone converts back to 16-bit and the frame length shrinks "
@@ -1467,7 +1521,7 @@ static void page_send()
     };
     int proto_idx = g_set.proto_version == 1 ? 1 : 0;
     muted(T("协议版本", "Protocol"));
-    ImGui::SetNextItemWidth(sc(420));
+    ImGui::SetNextItemWidth(combo_width(proto_items, 2, 420));
     if (ImGui::Combo("##proto", &proto_idx, proto_items, 2)) {
         g_set.proto_version = proto_idx == 1 ? 1 : 2;
         // Protocol only affects the handshake, so it applies live on the next connection.
@@ -1478,7 +1532,7 @@ static void page_send()
     }
     muted(T("新版手机配新版电脑默认用 PCM v2；任一端是旧版（0.1.1）时会自动退回 PCM v1。"
             "这里可手动强制 v1 排查兼容问题；不用重启服务，下次连接生效。",
-            "New phones use PCM v2 with a new PC; either side being old (0.1.1) falls back to "
+            "New phones use PCM v2 with a new " AD_PC_LABEL "; either side being old (0.1.1) falls back to "
             "PCM v1 automatically. Force v1 here for troubleshooting; no server restart needed, "
             "applies on the next connection."));
 
@@ -1502,7 +1556,7 @@ static void page_send()
     }
     muted(T("编码位深（PCM）", "Bit depth (PCM)"));
     ImGui::BeginDisabled(opus_active);
-    ImGui::SetNextItemWidth(sc(420));
+    ImGui::SetNextItemWidth(combo_width(enc_items, 5, 420));
     if (ImGui::Combo("##encoding", &enc_idx, enc_items, 5)) {
         g_set.encoding = enc_values[enc_idx];
         save_config();
@@ -1517,7 +1571,7 @@ static void page_send()
     int frame_idx = g_set.frame_ms_x10 == 50 ? 1 : 0;
     muted(T("帧长（PCM）", "Frame length (PCM)"));
     ImGui::BeginDisabled(opus_active);
-    ImGui::SetNextItemWidth(sc(320));
+    ImGui::SetNextItemWidth(combo_width(frame_items, 2, 320));
     if (ImGui::Combo("##frame_ms", &frame_idx, frame_items, 2)) {
         g_set.frame_ms_x10 = frame_values[frame_idx];
         save_config();
@@ -1532,7 +1586,7 @@ static void page_send()
     int codec_idx = (force_v1 || g_set.codec != 1) ? 0 : 1;
     muted(T("传输编码（Opus 仅 PCM v2）", "Transport codec (Opus is PCM v2 only)"));
     ImGui::BeginDisabled(force_v1);
-    ImGui::SetNextItemWidth(sc(320));
+    ImGui::SetNextItemWidth(combo_width(codec_items, 2, 320));
     if (ImGui::Combo("##codec", &codec_idx, codec_items, 2)) {
         g_set.codec = codec_idx;
         save_config();
@@ -1541,7 +1595,7 @@ static void page_send()
 
     const bool running_now = is_running();
     muted(T("位深、帧长、编码由电脑端选择、手机跟随；修改后需「停止」再「启动」服务才生效（协议版本除外）。",
-            "Bit depth, frame length and codec are chosen on the PC and followed by the phone; "
+            "Bit depth, frame length and codec are chosen on the " AD_PC_LABEL " and followed by the phone; "
             "stop and start the server after changing them (protocol version applies on reconnect)."));
 
     auto bits_text = [](const audio_manager::wire_pcm_format_t& w) {
@@ -1592,7 +1646,7 @@ static void page_send()
         ImGui::TextWrapped("%s", T("启动后 Opus：固定 10 ms 帧 / 约 160 kbps（立体声），新版手机已内置 Opus 解码/编码；"
                              "旧版手机不支持时 PC 自动回退 PCM v2。位深对 Opus 不适用（始终 16-bit PCM 输入）。",
                              "After start, Opus: fixed 10 ms frames / ~160 kbps stereo; current phones bundle "
-                             "Opus decode/encode and older phones make the PC fall back to PCM v2. Bit depth "
+                             "Opus decode/encode and older phones make the " AD_PC_LABEL " fall back to PCM v2. Bit depth "
                              "does not apply to Opus (always 16-bit PCM input)."));
     } else {
         const auto wire_sel = audio_manager::wire_pcm_format((audio_manager::encoding_t)g_set.encoding);
@@ -1711,12 +1765,12 @@ static void page_link()
     ImGui::AlignTextToFramePadding();
     muted(T("手机端填：", "On the phone:"));
     ImGui::SameLine(0, sc(8));
-    ImGui::Text("%s:%d", addr.empty() ? T("电脑的局域网 IP", "PC LAN IP") : addr.c_str(), display_port());
+    ImGui::Text("%s:%d", addr.empty() ? T("电脑的局域网 IP", AD_PC_LABEL " LAN IP") : addr.c_str(), display_port());
     ImGui::SameLine(0, sc(12));
     // A normal Button, not SmallButton: SmallButton drops FramePadding.y to 0, which made this the
     // only ~20 px control on a page otherwise built from 32 px ones, and it did not line up with
     // the address text next to it.
-    if (ImGui::Button(T("复制##addr", "Copy##addr"), ImVec2(button_width(T("复制", "Copy")), sc(28)))) {
+    if (ImGui::Button(T("复制##addr", "Copy##addr"), ImVec2(button_width(T("复制", "Copy")), sc(32)))) {
         std::string s = addr + ":" + std::to_string(display_port());
         ImGui::SetClipboardText(s.c_str());
     }
@@ -1738,16 +1792,23 @@ static void page_link()
     bullet_wrapped(T("Wi-Fi：同一个路由器，最方便，延迟 50–150 ms。",
                      "Wi-Fi: same router, easiest, 50\u2013150 ms latency."));
     bullet_wrapped(T("USB 网络共享：手机开“USB 共享网络”，电脑多一个网卡，最稳。",
-                     "USB tethering: enable it on the phone, the PC gets another adapter, most stable."));
-    bullet_wrapped(T("adb reverse：USB 调试转发，电脑→手机播放与手机→电脑发送都走 TCP。"
-                     "三端口都转发即可双向：adb reverse tcp:42730 tcp:42730、"
-                     "adb reverse tcp:42731 tcp:42731、adb reverse tcp:42732 tcp:42732。"
-                     "旧版电脑不支持 42731 下行时只能手机→电脑。",
-                     "adb reverse: USB debugging forwards TCP, and now carries both directions "
-                     "(PC \u2192 phone playback and phone \u2192 PC send). Forward all three ports: "
-                     "adb reverse tcp:42730 tcp:42730, adb reverse tcp:42731 tcp:42731, "
-                     "adb reverse tcp:42732 tcp:42732. An older PC without 42731 supports only "
-                     "phone \u2192 PC."));
+                     "USB tethering: enable it on the phone, the " AD_PC_LABEL " gets another adapter, most stable."));
+    {
+        char adb[768];
+        const int p0 = display_port();
+        snprintf(adb, sizeof(adb),
+                 T("adb reverse：USB 调试转发，电脑→手机播放与手机→电脑发送都走 TCP。"
+                   "三端口都转发即可双向：adb reverse tcp:%d tcp:%d、"
+                   "adb reverse tcp:%d tcp:%d、adb reverse tcp:%d tcp:%d。"
+                   "旧版电脑不支持 %d 下行时只能手机→电脑。",
+                   "adb reverse: USB debugging forwards TCP, and now carries both directions "
+                   "(" AD_PC_LABEL " \u2192 phone playback and phone \u2192 " AD_PC_LABEL " send). "
+                   "Forward all three ports: adb reverse tcp:%d tcp:%d, adb reverse tcp:%d tcp:%d, "
+                   "adb reverse tcp:%d tcp:%d. An older " AD_PC_LABEL " without %d supports only "
+                   "phone \u2192 " AD_PC_LABEL "."),
+                 p0, p0, p0 + 1, p0 + 1, p0 + 2, p0 + 2, p0 + 1);
+        bullet_wrapped(adb);
+    }
     ImGui::Dummy(ImVec2(0, 4));
     muted(T("播放走系统混音器，延迟最大；注入还要再多 30–60 ms。想快就开手机设置的「低延迟模式」，"
             "「抖动缓冲」保持默认 15 ms。不支持蓝牙传输。",
@@ -1948,7 +2009,7 @@ static void uplink_lane_controls(
 static void page_receive()
 {
     page_header(T("接收", "Receive"), T("手机的声音送到电脑：麦克风和外放各自独立，可以只开一个，也可以同时开。",
-                                        "The phone's sound comes to the PC. Its microphone and its own output "
+                                        "The phone's sound comes to the " AD_PC_LABEL ". Its microphone and its own output "
                                         "are independent: either one, or both at once."));
 
     // ---- two lanes, each with its own device, volume and gain. Same layout top and bottom.
@@ -1986,11 +2047,19 @@ static void page_receive()
     muted(T("设备选择在手机端下一次开始发送时生效（已开始的发送在手机上重开一次「发送」即可）；音量/增益立即作用于正在发送的声音。",
             "A device change applies the next time the phone starts sending (toggle Send off/on on "
             "the phone to move an already-running lane); volume/gain apply immediately."));
+#ifdef __APPLE__
+    muted(T("两路各选自己的设备，也可以选同一个。想让它当麦克风用：安装一个虚拟音频设备（如 BlackHole 2ch "
+            "或 Loopback），把两路输出到它，再到微信、Discord 里把麦克风选成这个虚拟设备。",
+            "Each lane picks its own device, or the same one. To use it as a microphone, install "
+            "a virtual audio device (such as BlackHole 2ch or Loopback), play the lanes into it, "
+            "then select that device as the microphone in WeChat or Discord."));
+#else
     muted(T("两路各选自己的设备，也可以选同一个。想让它当麦克风用：选虚拟声卡（如 VoiceMeeter Input / "
             "CABLE Input），再到微信、Discord 里把麦克风选成对应的 Output 设备。",
             "Each lane picks its own device, or the same one. To use it as a microphone, pick a "
             "virtual cable (VoiceMeeter Input / CABLE Input), then select the matching Output "
             "device as the microphone in WeChat or Discord."));
+#endif
     card_end();
 
     // ---- connected lanes
@@ -2024,20 +2093,20 @@ static void page_receive()
              uplink_port);
     bullet_wrapped(line);
     bullet_wrapped(T("adb reverse：改用 TCP 转发；电脑→手机（端口 +1）与手机→电脑（端口 +2）都可用。",
-                     "adb reverse: forwarded over TCP; both PC \u2192 phone (port +1) and phone \u2192 PC "
+                     "adb reverse: forwarded over TCP; both " AD_PC_LABEL " \u2192 phone (port +1) and phone \u2192 " AD_PC_LABEL " "
                      "(port +2) work."));
     ImGui::Dummy(ImVec2(0, 4));
     ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
     ImGui::TextWrapped(T("走 adb reverse 时在电脑上执行三条转发：adb reverse tcp:%d tcp:%d、tcp:%d tcp:%d、tcp:%d tcp:%d。"
                          "三条都转才能双向；旧版电脑不支持 +1 下行时只能手机往电脑送。",
-                         "Over adb reverse run three forwards on the PC: adb reverse tcp:%d tcp:%d, "
+                         "Over adb reverse run three forwards on the " AD_PC_LABEL ": adb reverse tcp:%d tcp:%d, "
                          "tcp:%d tcp:%d, tcp:%d tcp:%d. All three are needed for both directions; an "
-                         "older PC without +1 downlink only carries phone audio into the PC."),
+                         "older " AD_PC_LABEL " without +1 downlink only carries phone audio into the " AD_PC_LABEL "."),
                       display_port(), display_port(), display_port() + 1, display_port() + 1, display_port() + 2, display_port() + 2);
     ImGui::PopStyleColor();
     ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
-    ImGui::Text("adb reverse tcp:%d tcp:%d  /  tcp:%d tcp:%d  /  tcp:%d tcp:%d",
-                display_port(), display_port(), display_port() + 1, display_port() + 1, display_port() + 2, display_port() + 2);
+    ImGui::TextWrapped("adb reverse tcp:%d tcp:%d  /  tcp:%d tcp:%d  /  tcp:%d tcp:%d",
+                       display_port(), display_port(), display_port() + 1, display_port() + 1, display_port() + 2, display_port() + 2);
     ImGui::PopStyleColor();
     card_end();
 }
@@ -2103,6 +2172,7 @@ static void page_settings()
     ImGui::SetNextItemWidth(colw);
     const char* lang_items[] = { "简体中文", "English" };
     if (ImGui::Combo("##lang", &g_set.lang, lang_items, 2)) {
+        platform_mac::set_menu_language(g_set.lang == 1);
         save_config();
     }
     ImGui::Dummy(ImVec2(0, 12 * g_scale));
@@ -2135,7 +2205,7 @@ static void page_settings()
     ImGui::Text("AudioDrop %s", kAppVersion);
     muted(T("把电脑的声音送到手机，也能把手机的声音送回电脑。\n"
             "基于 audio-share（Apache-2.0）的采集与传输核心，界面为本项目自绘。",
-            "PC audio to the phone, and the phone's audio back to the PC.\n"
+            AD_PC_LABEL " audio to the phone, and the phone's audio back to the " AD_PC_LABEL ".\n"
             "Capture and transport core from audio-share (Apache-2.0); this UI is written for AudioDrop."));
     ImGui::Dummy(ImVec2(0, 8));
     if (ImGui::Button(T("GitHub 发布页", "GitHub Releases"), sz(190, 34))) {
@@ -2173,11 +2243,12 @@ static void draw_ui()
     ImGui::PushFont(g_font_h1);
     ImGui::TextUnformatted("AudioDrop");
     ImGui::PopFont();
-    ImGui::PushStyleColor(ImGuiCol_Text, kDim);
-    // The app carries audio in both directions, but the two arrow glyphs that would say so
-    // (U+21C4 ⇄ and U+2194 ↔) are missing from Microsoft YaHei, and ImGui substitutes '?' for a
-    // missing glyph — the rail literally rendered "PC ? phone". Words are honest and always render.
-    ImGui::TextUnformatted(T("电脑与手机 双向", "PC and phone, both ways"));
+    ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+    // Wrap inside the rail: "PC and phone, both ways" was wider than the compact sidebar and its
+    // tail was clipped. (U+21C4/U+2194 are missing from Microsoft YaHei, hence words, not arrows.)
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextWrapped("%s", T("电脑与手机 双向", AD_PC_LABEL " and phone, both ways"));
+    ImGui::PopTextWrapPos();
     ImGui::PopStyleColor();
     ImGui::Dummy(ImVec2(0, 22 * g_scale));
 
@@ -2199,7 +2270,7 @@ static void draw_ui()
     ImGui::PopStyleColor();
     ImGui::SameLine(0, 7 * g_scale);
     muted(is_running() ? T("服务运行中", "Server running") : T("服务已停止", "Server stopped"));
-    ImGui::PushStyleColor(ImGuiCol_Text, kDim);
+    ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
     ImGui::Text("v%s", kAppVersion);
     ImGui::PopStyleColor();
 
@@ -2579,12 +2650,11 @@ static int run_app_mac(int argc, char** argv)
     }
 
     // macOS lays the window out in AppKit points (1 pt = 1 logical pixel). The shared UI was tuned
-    // on Windows at 100% DPI (15.5 px body text); the Mac shell renders at 0.70x (10.9 pt body, 9.1 pt
-    // small, 16.1 pt headings) and opens at 720x480 pt — a compact panel that stays out of the way
-    // beside the menu bar and Dock, while the reading column keeps its designed line length.
+    // on Windows at 100% DPI (15.5 px body text); the Mac shell renders at 0.84x (13.0 pt body,
+    // 19.3 pt headings — macOS HIG body size) and opens at 720x480 pt, clamped to the screen.
     constexpr int kMacWindowW = 720;
     constexpr int kMacWindowH = 480;
-    constexpr float kMacUiScale = 0.70f;
+    constexpr float kMacUiScale = 0.84f;
 
     try {
         auto logger = spdlog::basic_logger_mt("file", log_path(), true);
@@ -2606,6 +2676,8 @@ static int run_app_mac(int argc, char** argv)
     }
     // Keep the macOS "keep running after closing the window" default aligned with the setting.
     platform_mac::set_close_to_background(g_set.close_to_tray);
+    // Main-menu items follow the same language setting as the ImGui UI (safe before init()).
+    platform_mac::set_menu_language(g_set.lang == 1);
     // Cmd+Q / Dock Quit / logout end the process inside AppKit's terminate path, so give the shell
     // the same stop-server + save-config step the window-close exit runs below.
     platform_mac::set_termination_handler([] {
@@ -2622,11 +2694,15 @@ static int run_app_mac(int argc, char** argv)
         }
         spdlog::error("window init failed: {}", shell_error);
         std::fprintf(stderr, "AudioDrop: %s\n", shell_error.c_str());
+        // Finder launches have no terminal: show the failure instead of exiting silently.
+        const std::string alert = std::string(T("窗口初始化失败：\n", "The window could not be created:\n")) +
+                                  shell_error;
+        platform_mac::show_error_alert(T("AudioDrop 无法启动", "AudioDrop could not start"), alert);
         return 1;
     }
 
     // Layout is in AppKit points; Retina density comes from ImGui's DisplayFramebufferScale, so
-    // g_scale only sets the Mac type scale (0.70x -> ~10.9 pt body text), independent of display DPI.
+    // g_scale only sets the Mac type scale (0.84x -> ~13.0 pt body text), independent of display DPI.
     g_scale = kMacUiScale;
 
     IMGUI_CHECKVERSION();
@@ -2642,6 +2718,10 @@ static int run_app_mac(int argc, char** argv)
         spdlog::error("failed to initialise the Metal/OSX backends");
         platform_mac::shutdown();
         ImGui::DestroyContext();
+        platform_mac::show_error_alert(
+            T("AudioDrop 无法启动", "AudioDrop could not start"),
+            T("图形后端初始化失败。请确认这台 Mac 支持 Metal 或 OpenGL 3.2。\n",
+              "The graphics backend could not be initialised. This Mac needs Metal or OpenGL 3.2.\n"));
         return 1;
     }
 

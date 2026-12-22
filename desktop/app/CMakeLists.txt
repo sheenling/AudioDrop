@@ -67,15 +67,11 @@ if(APPLE)
         ${SOXR_INCLUDE_DIR}
     )
 
-    target_link_libraries(audiodrop PRIVATE
-        Opus::opus
-        ${SOXR_LIBRARY}
-        asio::asio
-        spdlog::spdlog_header_only
-        protobuf::libprotobuf
-        imgui::imgui
-        fmt::fmt
-        Threads::Threads
+    # ScreenCaptureKit (system audio capture, macOS 13+) only exists in the macOS 13+ SDK.
+    # audio_manager_impl.mm guards the same header with __has_include; link the framework
+    # conditionally so the app still builds with the macOS 12 SDK (microphone capture only).
+    find_library(AD_SCREEN_CAPTURE_KIT_FRAMEWORK ScreenCaptureKit)
+    set(AD_MACOS_FRAMEWORKS
         "-framework Cocoa"
         "-framework Metal"
         "-framework QuartzCore"
@@ -87,8 +83,24 @@ if(APPLE)
         "-framework CoreMedia"
         "-framework CoreText"
         "-framework AVFoundation"
-        "-framework ScreenCaptureKit"
         "-framework OpenGL"
+    )
+    if(AD_SCREEN_CAPTURE_KIT_FRAMEWORK)
+        list(APPEND AD_MACOS_FRAMEWORKS "-framework ScreenCaptureKit")
+    else()
+        message(STATUS "ScreenCaptureKit not found in the active SDK: building microphone-only capture")
+    endif()
+
+    target_link_libraries(audiodrop PRIVATE
+        Opus::opus
+        ${SOXR_LIBRARY}
+        asio::asio
+        spdlog::spdlog_header_only
+        protobuf::libprotobuf
+        imgui::imgui
+        fmt::fmt
+        Threads::Threads
+        ${AD_MACOS_FRAMEWORKS}
     )
 
     set_target_properties(audiodrop PROPERTIES

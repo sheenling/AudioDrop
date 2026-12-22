@@ -70,10 +70,16 @@ The script:
    Windows-only. The first run compiles protobuf/abseil/opus/soxr/imgui and
    takes several minutes.
 3. Configures `desktop/app` with CMake (Ninja when available), builds
-   `AudioDrop.app` + `pcm_v2_test` and runs the unit tests.
+   `AudioDrop.app` + `pcm_v2_test` and runs the unit tests. ScreenCaptureKit is
+   linked conditionally with `find_library`, so a macOS 12 SDK still builds the
+   microphone-only capture path. If the test binary is missing
+   (`$BUILD_DIR/pcm_v2_test` or `$BUILD_DIR/Release/pcm_v2_test`), the script
+   stops instead of packaging untested code.
 4. Normalizes the bundle permissions (directories 755, files 644,
    `Contents/MacOS/*` 755), ad-hoc signs it (`codesign --force --deep --sign -`)
-   and packages `dist/AudioDrop-macos-<x64|arm64>.dmg` containing
+   and checks the result: `plutil -lint` on `Contents/Info.plist`,
+   `LC_BUILD_VERSION minos` equal to 12.0, and no Homebrew dylib paths in
+   `otool -L`. It then packages `dist/AudioDrop-macos-<x64|arm64>.dmg` containing
    `AudioDrop.app` and an `Applications` symlink. Before creating the image the
    staged `AudioDrop.app` directory is touched so Finder/IconServices refreshes
    the icon when a new DMG mounts at the same `/Volumes/AudioDrop` path;
@@ -85,13 +91,16 @@ screen & system audio / audio capture / local network usage strings. The app
 icon is `desktop/app/AppIcon.icns` (the only icon source in the repo; CMake
 copies it into `Contents/Resources/`): the same mark as the Windows `app.ico`
 and the Android launcher icon, an indigo (`#3E63DD`) rounded square with three
-white waveform bars. The Mac UI renders at a 0.70× type scale in a 720×480 pt
-default window (minimum 680×430 pt). The UI uses Cocoa + Metal (`imgui_impl_osx` + `imgui_impl_metal`);
+white waveform bars. The Mac UI renders at a 0.84× type scale (13.02 pt body,
+19.32 pt headings) in a 720×480 pt default window (minimum 680×430 pt). The UI
+uses Cocoa + Metal (`imgui_impl_osx` + `imgui_impl_metal`);
 when `MTLCreateSystemDefaultDevice()` returns nil (for example a VMware guest)
-it falls back to `NSOpenGLView` (OpenGL 3.2 Core, hardware or Apple Software
-Renderer) with `imgui_impl_opengl3`. One binary targets macOS 12.0 and above —
-macOS 15 is tested, macOS 26+ is forward-compatible (only system frameworks,
-runtime `@available` guards; see [16-macos-port.md](16-macos-port.md) §2.4).
+or the Metal layer/queue is unusable, it falls back to `NSOpenGLView` (OpenGL
+3.2 Core, hardware or Apple Software Renderer) with `imgui_impl_opengl3`. One
+binary targets macOS 12.0 and above, but only macOS 15.8.1 has been run-tested;
+macOS 12–14 and 26+ are untested (only system libraries, runtime `@available`
+guards; OpenGL is deprecated, so use a Metal-capable Mac on 26+; see
+[16-macos-port.md](16-macos-port.md) §2.4).
 The DMG is ad-hoc signed and not notarized; a downloaded copy is quarantined
 and on macOS 15+ right-click → Open no longer bypasses Gatekeeper — use
 System Settings → Privacy & Security → Open Anyway, or
@@ -105,7 +114,9 @@ there, copying only the finished DMG back to `dist/`.
 Output: `dist/AudioDrop-macos-x64.dmg` on an Intel Mac or
 `dist/AudioDrop-macos-arm64.dmg` on an Apple Silicon Mac. Only the x64 DMG is
 built by the current release flow; build `arm64` on an arm64 Mac with the same
-script (the x64 package runs on Apple Silicon through Rosetta 2).
+script (the x64 package runs on Apple Silicon through Rosetta 2; Apple has said
+macOS 26 is the last Intel Mac release and Rosetta 2 runs through macOS 27, so
+an arm64 build is the long-term option for Apple Silicon).
 
 ## Windows installer (NSIS)
 

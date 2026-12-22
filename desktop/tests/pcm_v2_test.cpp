@@ -370,6 +370,181 @@ static void test_framer_adaptive_drift()
     CHECK(payload_total == (size_t)frames * 1440);
 }
 
+static void test_framer_macos_float_and_large_slices()
+{
+    // 1) Float32 stereo at 48 kHz (ScreenCaptureKit / AUHAL native format) -> 16-bit stereo.
+    {
+        int frames = 0, bad = 0;
+        int16_t first[4] = {};
+        pcm_v2::framer fr;
+        CHECK(fr.configure(native_pcm(48000, 2, 32, true), 48000, 2, 16, false, false, 75, 160000,
+                           [&](const uint8_t* frame, size_t frame_len, const uint8_t* pcm, size_t pcm_len, uint8_t) {
+                               pcm_v2::header h;
+                               if (!pcm_v2::parse_header(frame, frame_len, h) || h.payload_len != 1440 ||
+                                   pcm_len != 1440) {
+                                   bad++;
+                                   return;
+                               }
+                               if (frames == 0) {
+                                   std::memcpy(first, pcm, sizeof(first));
+                               }
+                               frames++;
+                           }));
+        std::vector<float> block(480 * 2);
+        for (size_t i = 0; i < block.size(); i++) {
+            block[i] = (i & 1) == 0 ? 0.5f : -0.5f;
+        }
+        for (int b = 0; b < 4; b++) { // 40 ms in 10 ms slices -> 5 x 7.5 ms + carry
+            fr.push(reinterpret_cast<const uint8_t*>(block.data()), block.size() * sizeof(float), false);
+        }
+        CHECK(bad == 0);
+        CHECK(frames == 5);
+        // TPDF dither is at most +-1 LSB around 0.5 * 32767.
+        CHECK(first[0] >= 16382 && first[0] <= 16385);
+        CHECK(first[1] >= -16386 && first[1] <= -16382);
+    }
+
+    // 2) Float32 mono at 48 kHz -> both stereo channels identical.
+    {
+        int frames = 0, bad = 0;
+        int16_t first[4] = {};
+        pcm_v2::framer fr;
+        CHECK(fr.configure(native_pcm(48000, 1, 32, true), 48000, 2, 16, false, false, 75, 160000,
+                           [&](const uint8_t* frame, size_t frame_len, const uint8_t* pcm, size_t pcm_len, uint8_t) {
+                               pcm_v2::header h;
+                               if (!pcm_v2::parse_header(frame, frame_len, h) || pcm_len != 1440) {
+                                   bad++;
+                                   return;
+                               }
+                               if (frames == 0) {
+                                   std::memcpy(first, pcm, sizeof(first));
+                               }
+                               frames++;
+                           }));
+        std::vector<float> block(480, 0.25f);
+        for (int b = 0; b < 3; b++) {
+            fr.push(reinterpret_cast<const uint8_t*>(block.data()), block.size() * sizeof(float), false);
+        }
+        CHECK(bad == 0 && frames == 4);
+        // Both channels carry the mono signal; TPDF dither is independent per sample (<= 2 LSB diff).
+        CHECK(std::abs(first[0] - first[1]) <= 2);
+        CHECK(std::abs(first[2] - first[3]) <= 2);
+        CHECK(first[0] >= 8190 && first[0] <= 8194);
+        CHECK(first[1] >= 8190 && first[1] <= 8194);
+    }
+
+    // 3) Multichannel float32 input (e.g. a 6-channel aggregate device): channels 0/1 go to L/R
+    //    and the rest are ignored rather than shifting the interleave.
+    {
+        constexpr int kCh = 6;
+        int frames = 0, bad = 0;
+        int16_t first[4] = {};
+        pcm_v2::framer fr;
+        CHECK(fr.configure(native_pcm(48000, kCh, 32, true), 48000, 2, 16, false, false, 75, 160000,
+                           [&](const uint8_t* frame, size_t frame_len, const uint8_t* pcm, size_t pcm_len, uint8_t) {
+                               pcm_v2::header h;
+                               if (!pcm_v2::parse_header(frame, frame_len, h) || pcm_len != 1440) {
+                                   bad++;
+                                   return;
+                               }
+                               if (frames == 0) {
+                                   std::memcpy(first, pcm, sizeof(first));
+                               }
+                               frames++;
+                           }));
+        std::vector<float> block(960 * kCh);
+        for (size_t i = 0; i < 960; i++) {
+            block[i * kCh + 0] = 0.25f;
+            block[i * kCh + 1] = -0.25f;
+            for (int c = 2; c < kCh; c++) {
+                block[i * kCh + c] = 0.75f;
+            }
+        }
+        fr.push(reinterpret_cast<const uint8_t*>(block.data()), block.size() * sizeof(float), false);
+        CHECK(bad == 0 && frames == 2);
+        CHECK(first[0] >= 8190 && first[0] <= 8194);
+        CHECK(first[1] >= -8194 && first[1] <= -8190);
+    }
+
+    // 4) Float32 96 kHz -> 48 kHz: resampler active across many 10 ms slices.
+    {
+        int frames = 0, bad = 0;
+        pcm_v2::framer fr;
+        CHECK(fr.configure(native_pcm(96000, 2, 32, true), 48000, 2, 16, false, false, 75, 160000,
+                           [&](const uint8_t* frame, size_t frame_len, const uint8_t* pcm, size_t pcm_len, uint8_t) {
+                               pcm_v2::header h;
+                               if (!pcm_v2::parse_header(frame, frame_len, h) || h.payload_len != 1440 ||
+                                   pcm_len != 1440) {
+                                   bad++;
+                                   return;
+                               }
+                               frames++;
+                           }));
+        CHECK(fr.output_rate() == 48000 && fr.frame_ms_x10() == 75);
+        std::vector<float> block(960 * 2);
+        for (size_t i = 0; i < block.size(); i += 2) {
+            const float v = 0.3f * std::sin(6.283185307179586 * 440.0 * (double)(i / 2) / 96000.0);
+            block[i] = v;
+            block[i + 1] = v;
+        }
+        for (int b = 0; b < 100; b++) {
+            fr.push(reinterpret_cast<const uint8_t*>(block.data()), block.size() * sizeof(float), false);
+        }
+        CHECK(bad == 0);
+        CHECK(frames >= 128 && frames <= 134);
+    }
+
+    // 5) Larger slices (100 ms = 4800 frames) in one push: carry across frames stays exact and
+    //    the preallocated buffers handle pushes far bigger than a normal 10 ms callback.
+    {
+        int frames = 0, bad = 0;
+        pcm_v2::framer fr;
+        CHECK(fr.configure(native_pcm(48000, 2, 32, true), 48000, 2, 16, false, false, 75, 160000,
+                           [&](const uint8_t* frame, size_t frame_len, const uint8_t* pcm, size_t pcm_len, uint8_t) {
+                               pcm_v2::header h;
+                               if (!pcm_v2::parse_header(frame, frame_len, h) || h.payload_len != 1440 ||
+                                   pcm_len != 1440) {
+                                   bad++;
+                                   return;
+                               }
+                               frames++;
+                           }));
+        std::vector<float> block(4800 * 2, 0.1f);
+        fr.push(reinterpret_cast<const uint8_t*>(block.data()), block.size() * sizeof(float), false);
+        CHECK(frames == 13); // 4800 / 360 = 13 frames, 120 frames carried
+        fr.push(reinterpret_cast<const uint8_t*>(block.data()), block.size() * sizeof(float), false);
+        CHECK(frames == 26); // carry 120 + 4800 = 4920 -> 13 more, 240 carried
+        CHECK(bad == 0);
+    }
+
+    // 6) Fixed 16-bit PCM fast path with 100 ms slices: index-based drain keeps carry exact.
+    {
+        int frames = 0, bad = 0;
+        pcm_v2::framer fr;
+        CHECK(fr.configure(native_pcm(48000, 2, 16), 48000, 2, 16, false, false, 75, 160000,
+                           [&](const uint8_t* frame, size_t frame_len, const uint8_t* pcm, size_t pcm_len, uint8_t) {
+                               (void)pcm;
+                               pcm_v2::header h;
+                               if (!pcm_v2::parse_header(frame, frame_len, h) || pcm_len != 1440) {
+                                   bad++;
+                                   return;
+                               }
+                               frames++;
+                           }));
+        std::vector<int16_t> block(4800 * 2, 1234);
+        fr.push(reinterpret_cast<const uint8_t*>(block.data()), block.size() * sizeof(int16_t), false);
+        CHECK(frames == 13);
+        fr.push(reinterpret_cast<const uint8_t*>(block.data()), block.size() * sizeof(int16_t), false);
+        CHECK(frames == 26);
+        // 3 more pushes of 4800 = 14400; carry 240 + 14400 = 14640 = 40 frames + 240 carry.
+        for (int b = 0; b < 3; b++) {
+            fr.push(reinterpret_cast<const uint8_t*>(block.data()), block.size() * sizeof(int16_t), false);
+        }
+        CHECK(frames == 26 + 40);
+        CHECK(bad == 0);
+    }
+}
+
 static void test_opus_roundtrip()
 {
     opus_encoder enc;
@@ -511,6 +686,7 @@ int main()
     test_framer_resample();
     test_framer_bitdepths();
     test_framer_adaptive_drift();
+    test_framer_macos_float_and_large_slices();
     test_opus_roundtrip();
     test_jitter();
     if (g_failures == 0) {
