@@ -1,4 +1,4 @@
-AudioDrop 0.2.0 third-party licence notices
+AudioDrop 0.2.1 third-party licence notices
 ==========================================
 
 AudioDrop is licensed under the Apache License, Version 2.0, and is derived

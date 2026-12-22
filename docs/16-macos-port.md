@@ -19,7 +19,7 @@
 > `audiodrop.exe` 并通过 `pcm_v2_test`（`all passed`）；`desktop/vcpkg.json` 未改动，Windows 依赖清单不变。
 > 2026-12-21 与 2026-12-22 的 macOS 审计修复改了 Apple 分支、macOS 资源，以及共享核心（`pcm_v2`、`network_manager`）
 > 中不改变协议与平台接口的健壮性修复。2026-12-22 的统一 0.2.1 重建把 Windows 产物（`audiodrop.exe` / 安装包）与 Android
-> APK 也更新为 0.2.1（见 `docs/13-android-version-matrix.md` §0 第八轮），协议与 macOS 包行为未变。
+> APK 也更新为 0.2.1 / 3018（APK 内的许可文件头也同步改为 0.2.1），协议与 macOS 包行为未变。
 
 ## 1. 目标
 
