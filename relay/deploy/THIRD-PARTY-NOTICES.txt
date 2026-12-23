@@ -1,0 +1,59 @@
+AudioDrop Relay - Third-Party Notices
+=====================================
+
+This package contains the following third-party components.
+
+1. Go standard library (linked statically into audiodrop-server, and into
+   audiodrop-agent when included)
+   License: BSD-3-Clause
+   Copyright: The Go Authors. https://go.dev/
+
+2. google.golang.org/protobuf v1.36.12 (linked statically)
+   License: BSD-3-Clause
+   Copyright: The Go Authors. https://github.com/protocolbuffers/protobuf-go
+
+3. libopus (linked dynamically by audiodrop-agent at build time when built
+   with cgo on Linux; not bundled in this package)
+   License: BSD-3-Clause
+   Copyright: Xiph.Org Foundation and contributors. https://opus-codec.org/
+
+4. The protobuf message definitions in protos/relay.proto are derived from the
+   AudioDrop project (which includes work Copyright 2022-2024 mkckr0,
+   https://github.com/mkckr0) and are licensed under the Apache License,
+   Version 2.0. https://www.apache.org/licenses/LICENSE-2.0
+
+BSD 3-Clause License
+--------------------
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Apache License, Version 2.0
+---------------------------
+The full text of the Apache License 2.0 is available at
+https://www.apache.org/licenses/LICENSE-2.0 . The protobuf definitions are used
+only as data schema definitions in this package's build; the wire protocol
+they describe is defined by protos/relay.proto in the AudioDrop source
+repository.

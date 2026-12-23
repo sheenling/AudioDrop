@@ -38,6 +38,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.BatteryStd
 import androidx.compose.material.icons.filled.BubbleChart
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DeveloperMode
@@ -48,6 +50,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,8 +73,10 @@ import io.github.mkckr0.audio_share_app.inject.InjectRuntime
 import io.github.mkckr0.audio_share_app.inject.WirelessAdb
 import io.github.mkckr0.audio_share_app.model.AppSettingsKeys
 import io.github.mkckr0.audio_share_app.model.InjectionPrefs
+import io.github.mkckr0.audio_share_app.model.RelayKeys
 import io.github.mkckr0.audio_share_app.model.getBoolean
 import io.github.mkckr0.audio_share_app.service.FloatingService
+import io.github.mkckr0.audio_share_app.service.RelayController
 import io.github.mkckr0.audio_share_app.ui.base.Preference
 import io.github.mkckr0.audio_share_app.ui.base.PreferenceCategory
 import io.github.mkckr0.audio_share_app.ui.base.PreferenceScreen
@@ -85,9 +90,10 @@ private const val ACTION_DEVELOPMENT_SETTINGS = "com.android.settings.APPLICATIO
 
 @SuppressLint("BatteryLife")
 @Composable
-fun SettingsScreen() {
+fun SettingsScreen(onOpenCloud: () -> Unit = {}) {
 
     val context = LocalContext.current
+    LaunchedEffect(Unit) { RelayController.ensureLoaded(context) }
 
     PreferenceScreen(title = context.getString(R.string.label_settings)) {
 
@@ -139,6 +145,29 @@ fun SettingsScreen() {
                 summaryOn = context.getString(R.string.label_inject_resample_hint),
                 summaryOff = context.getString(R.string.label_inject_resample_hint_off),
             )
+        }
+
+        // --- Cloud relay (0.3.0): an optional, fully separate cloud path. The master switch is
+        // persisted in app_settings (`cloud_relay_enabled`, default false). While it is off the
+        // Cloud / Room entry is hidden and nothing cloud-related is ever started or registered.
+        PreferenceCategory(context.getString(R.string.label_cloud)) {
+            SwitchPreference(
+                icon = Icons.Default.Cloud,
+                key = RelayKeys.CLOUD_RELAY_ENABLED,
+                title = context.getString(R.string.cloud_master_title),
+                defaultValue = false,
+                summaryOn = context.getString(R.string.cloud_master_hint_on),
+                summaryOff = context.getString(R.string.cloud_master_hint_off),
+                onChange = { on -> RelayController.setMasterEnabled(context, on) },
+            )
+            if (RelayController.masterEnabled) {
+                Preference(
+                    icon = Icons.Default.CloudQueue,
+                    title = context.getString(R.string.cloud_open_title),
+                    summary = context.getString(R.string.cloud_open_summary),
+                    onClick = onOpenCloud,
+                )
+            }
         }
 
         // --- Device audio capabilities: what *this phone* can do, not what the PC sends. The Audio

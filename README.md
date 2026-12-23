@@ -11,26 +11,48 @@ phone over the local network.
 - **Phone → PC** — use the phone as a **wireless microphone**, or capture what
   the phone plays and send it back to the PC.
 
-No cloud, no account, no driver. The Windows agent captures with WASAPI and
-the macOS agent with ScreenCaptureKit (system sound, macOS 13+) or AUHAL
-(microphone); both stream 48 kHz stereo audio to the phone and reuse the same
-UI and wire protocol. The Android app is Jetpack Compose. Virtual-mic injection
-on Android 12+ works through wireless ADB, Shizuku or root — plain playback
-needs none of them.
+No cloud, no account, no driver — by default. The Windows agent captures with
+WASAPI and the macOS agent with ScreenCaptureKit (system sound, macOS 13+) or
+AUHAL (microphone); both stream 48 kHz stereo audio to the phone and reuse the
+same UI and wire protocol. The Android app is Jetpack Compose. Virtual-mic
+injection on Android 12+ works through wireless ADB, Shizuku or root — plain
+playback needs none of them.
 
-Version 0.2.0 adds the **PCM v2** wire protocol (14-byte frame header, per-frame
-sequence/timestamp, jitter buffer, packet-loss concealment, closed-loop
-clock-drift correction) as the default, plus an optional **Opus** codec (10 ms
-frames, VBR ~160 kbps stereo) selected on the PC. Legacy 0.1.1 peers keep
-working through the v1 handshake fallback. All four downloads are version
-0.2.1 (2026-12-22) — the Windows installer, the macOS DMG and both APKs were
-rebuilt from the same source tree; 0.2.1 keeps the same wire protocol and the
-0.2.0 build stays the last one tested on a phone. The 0.2.1 fixes are: a
-Windows compile error (the language selector called a macOS-only function
-outside its platform guard), an Android reconnect race that could leave the app
-stuck on "连接中" with no error after a quick stop → start or an automatic
-retry, and the PC uplink jitter buffer now restarting cleanly on the phone's
-first-frame reset flag when a restarted send lane reuses its PC-side id.
+Version 0.2.0 added the **PCM v2** wire protocol (14-byte frame header,
+per-frame sequence/timestamp, jitter buffer, packet-loss concealment,
+closed-loop clock-drift correction) as the default, plus an optional **Opus**
+codec (10 ms frames, VBR ~160 kbps stereo) selected on the PC. Legacy 0.1.1
+peers keep working through the v1 handshake fallback.
+
+Version 0.3.0 (2026-12-23) adds two optional transport modes on top of the
+unchanged 42730 LAN protocol:
+
+- **AudioDrop Relay** (`CLOUD_RELAY`, off by default): desktop and Android join
+  a self-hosted room over one outbound TLS/TCP port (default 443) through the
+  Go `audiodrop-server`, relay Opus streams without transcoding and mix
+  subscribed streams on the device. A private CA generated at install time is
+  trusted only through the imported invite code. The same release includes
+  `audiodrop-agent` (Linux, optional) for server-side tone / WAV / command-pipe
+  audio sources and Ogg Opus recording, offline
+  `AudioDrop-server-linux-amd64.zip` / `-arm64.zip` server packages, and a new
+  Android foreground service for cloud sessions. The desktop builds now link
+  OpenSSL (via vcpkg) for pinned-CA TLS.
+- **Direct LAN** (`ADP/1`, always available, no master switch, no relay
+  server): two endpoints on the same network — phone ↔ phone, PC ↔ PC or phone
+  ↔ PC — link directly over plain TCP (default port `42740`). One side hosts
+  and shows its local IPv4 addresses, port and a fresh 6-digit pairing code;
+  the other joins with those three values. Both sides can publish Opus audio
+  (desktop: the Send-page capture with codec Opus, capture started on the
+  Status page; Android: microphone or device audio) and mix the peer's stream
+  locally; one guest is accepted at a time. Direct LAN is plaintext on the
+  local network (the pairing code only gates joining); the cloud relay keeps
+  its TLS / private-CA / token model. The desktop app gains a **Direct** page;
+  Android gains a **直连 / Direct** tab.
+
+The 0.3.0 Windows installer, `relay` packages and both Android APKs are built
+from this tree; the macOS DMG remains 0.2.1 until it is rebuilt on a Mac with
+`desktop/build-macos.sh`, and 0.2.0 remains the last build tested on a real
+Android phone.
 
 ## Features
 
@@ -43,6 +65,8 @@ first-frame reset flag when a restarted send lane reuses its PC-side id.
 | Optional Opus | PC-selected (PCM / Opus, applies after Stop → Start); 10 ms frames; the phone decodes to 16-bit PCM into the same jitter buffer |
 | Low latency | optional direct hardware buffer, adjustable jitter buffer, Wi-Fi high-performance lock |
 | Bidirectional `adb reverse` | TCP 42730 (control), 42731 (v2 downlink), 42732 (uplink) |
+| Optional cloud relay (0.3.0) | `CLOUD_RELAY` off by default: self-hosted `audiodrop-server` on one TLS/TCP port (default 443), Opus streams relayed unchanged per stream and mixed on the device; invite code carries host, port, token and CA; settings stay per app |
+| Optional direct LAN (0.3.0) | server-less one-to-one TCP link (default port 42740, fresh 6-digit pairing code, plaintext) for phone ↔ phone and PC ↔ PC over Wi-Fi, a hotspot, USB tethering or an Ethernet cable; both sides publish Opus and mix the received stream locally; one guest at a time |
 | Injection without root | pair wireless ADB once, or use Shizuku / root; per-app target list and live diagnostics |
 | Everyday controls | floating ball, Quick Settings tile, tray icon, 简体中文 / English |
 | Portable state | `settings.ini` and `audiodrop.log` live next to the exe |
@@ -60,12 +84,14 @@ first-frame reset flag when a restarted send lane reuses its PC-side id.
 
 | File | For |
 |---|---|
-| `AudioDrop-windows-x64.exe` | Windows 10/11 installer — choose the folder, shortcuts, optional launch (version 0.2.1) |
-| `AudioDrop-macos-x64.dmg` | Intel Macs, macOS 12.0+ — version 0.2.1; drag `AudioDrop.app` to Applications; ad-hoc signed (not notarized) |
-| `AudioDrop-android-arm64.apk` | most phones (arm64-v8a) — version 0.2.1 (3018) |
-| `AudioDrop-android-arm32.apk` | older 32-bit phones (armeabi-v7a) — version 0.2.1 (3018) |
+| `AudioDrop-windows-x64.exe` | Windows 10/11 installer — choose the folder, shortcuts, optional launch (version 0.3.0) |
+| `AudioDrop-macos-x64.dmg` | Intel Macs, macOS 12.0+ — version 0.2.1 (rebuild 0.3.0 on a Mac with `desktop/build-macos.sh`); drag `AudioDrop.app` to Applications; ad-hoc signed (not notarized) |
+| `AudioDrop-android-arm64.apk` | most phones (arm64-v8a) — version 0.3.0 (3019) |
+| `AudioDrop-android-arm32.apk` | older 32-bit phones (armeabi-v7a) — version 0.3.0 (3019) |
+| `AudioDrop-server-linux-amd64.zip` | offline Linux x86_64 relay server package (server, install/uninstall scripts, systemd unit, operator README; the optional agent is built on Linux with libopus) — version 0.3.0 |
+| `AudioDrop-server-linux-arm64.zip` | offline Linux arm64 relay server package — version 0.3.0 |
 
-All four are attached to [Releases](https://github.com/sheenling/AudioDrop/releases).
+All are attached to [Releases](https://github.com/sheenling/AudioDrop/releases).
 
 ## Quick start
 
@@ -153,10 +179,28 @@ in 设置 — otherwise set the PC to `48000 Hz`.
   internet is quarantined, and on macOS 15+ right-click → Open no longer bypasses
   Gatekeeper — use System Settings → Privacy & Security → **Open Anyway**, or
   run `xattr -dr com.apple.quarantine /Applications/AudioDrop.app`.
-- **Trusted local networks only.** The wire protocol is plaintext with no
-  authentication or encryption: any device on the same network that can reach
-  the port can connect, play the PC's audio and send audio to the PC. Never
-  forward the ports to the internet.
+- **Cloud relay (optional, 0.3.0).** Turn on 设置 → 云端 / Settings → Cloud
+  relay, paste an `AD1.` invite code created on the server
+  (`audiodrop-server invite --dir /etc/audiodrop --room R --id ID --pub --sub`),
+  then Connect. The server package and operator guide live in
+  [relay/README.md](relay/README.md); the server only ever listens on its one
+  TLS/TCP port, and clients only make outbound connections. With the switch off
+  (default) the app opens no cloud socket and the LAN behaviour is unchanged.
+- **Direct LAN (0.3.0).** On the desktop open 直连 / Direct, on Android open
+  the 直连 / Direct tab. One device taps Start hosting and shows its local IPv4
+  addresses (including 169.254.x.x for a direct Ethernet cable), the port
+  (default 42740) and a fresh 6-digit pairing code; the other enters an
+  address, the port and the code and taps Connect. Both sides can publish
+  (desktop: tick "Publish local capture" and run the Send-page capture with
+  codec Opus; Android: Off / Microphone / Device audio) and automatically play
+  the peer's stream. No server and no cloud; plaintext on the local network.
+- **Trusted local networks only** for the LAN modes. The LAN wire protocol is
+  plaintext with no authentication or encryption: any device on the same
+  network that can reach the port can connect, play the PC's audio and send
+  audio to the PC. Direct LAN is plaintext too: its 6-digit pairing code only
+  gates joining and does not encrypt audio. Never forward the LAN ports to the
+  internet. (The optional cloud relay is separate: it requires TLS, a CA from
+  the invite and a signed token, and must be exposed as its own port.)
 - **Several phones at once.** One PC serves any number of phones; every phone
   negotiates its own protocol version and codec, so 0.1.1 phones keep working
   next to 0.2.0 ones. Phones sending back to the PC appear under 正在接收的手机
@@ -199,11 +243,26 @@ Registration datagrams (4-byte ids) are repeated until audio flows, so one lost
 packet does not silence a lane. Legacy v1 peers use bare PCM datagrams. See
 [docs/design.md](docs/design.md).
 
+The optional cloud relay (0.3.0) is a second, independent transport: a custom
+length-prefixed protocol over TLS/TCP on the server's single port, carrying the
+same 14-byte Opus v2 frames inside `MEDIA` frames, plus protobuf control
+messages defined in `protos/relay.proto`. The server forwards each stream to
+its subscribers without decoding it; receivers decode and mix locally. See
+[relay/README.md](relay/README.md).
+
+Direct LAN (0.3.0) is a third, server-less transport: the same framing,
+`protos/relay.proto` control messages and 14-byte Opus v2 `MEDIA` frames over
+plain TCP on one port (default 42740) between one host and one guest. The
+handshake is AUTH (6-digit pairing code) → WELCOME; either side may request a
+publish stream (PUBLISH_REQ / PUBLISH_RESULT / UNPUBLISH) and the receiver
+assigns the stream id; PING/PONG heartbeat closes a dead link after 20 s.
+
 ## Build from source
 
 Desktop: Windows — Visual Studio 2022, vcpkg, CMake + Ninja; macOS — Xcode
 Command Line Tools and `desktop/build-macos.sh` (bootstraps vcpkg, builds the
-bundle, runs `pcm_v2_test`, signs ad-hoc and writes
+bundle, runs `pcm_v2_test`, `relay_frame_test`, `relay_loopback_test` and
+`direct_loopback_test`, signs ad-hoc and writes
 `dist/AudioDrop-macos-<x64|arm64>.dmg`). Android: SDK 35, JDK 17, plus the
 Android NDK only if you want to rebuild the Opus JNI library. The exact
 commands, the Windows NSIS installer step and the repository layout are in
@@ -215,6 +274,7 @@ Opus `.so` is not committed) — dependencies come from vcpkg and Gradle.
 - [docs/usage.md](docs/usage.md) — every page and control of both apps, injection pairing, troubleshooting
 - [docs/design.md](docs/design.md) — transport, protocol, injection and ports
 - [docs/build.md](docs/build.md) — build from source, repository layout
+- [relay/README.md](relay/README.md) — optional cloud relay: Go server and agent layout, build/tests, offline Linux packages, server CLI
 - [docs/16-macos-port.md](docs/16-macos-port.md) — macOS port details: ScreenCaptureKit/AUHAL backends, icon, localized menus, Metal/OpenGL views, termination, `flock` single-instance handoff, permissions, build steps, audit fixes and the macOS version compatibility notes (Chinese)
 
 ## Licence

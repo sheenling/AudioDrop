@@ -10,7 +10,7 @@ Unicode true
 !include "LogicLib.nsh"
 
 !define APPNAME      "AudioDrop"
-!define APPVERSION   "0.2.1"
+!define APPVERSION   "0.3.0"
 !define PUBLISHER    "sheenling"
 !define UNINSTKEY    "AudioDrop"
 !define EXE          "audiodrop.exe"

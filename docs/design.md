@@ -176,6 +176,16 @@ TLS connection in the Android app (Conscrypt, through Kadb) is only for
 wireless-ADB pairing with the phone's own adbd and is separate from the
 AudioDrop protocol.
 
+The optional cloud relay (0.3.0) is a separate transport and does not change
+the LAN security model: TLS 1.2+ with AEAD suites, a private CA trusted only
+through the imported invite code, host/IP SAN verification, and HMAC-SHA256
+tokens with room, identity, role and expiry claims. There is no plaintext or
+"skip certificate" mode.
+
+Direct LAN (0.3.0) is plaintext like the 42730 LAN mode: it runs over plain
+TCP on the local network and its 6-digit pairing code only gates joining; it
+is not encryption and does not stop eavesdropping on the same network.
+
 ## Ports
 
 | Port | Protocol | Direction |
@@ -184,3 +194,62 @@ AudioDrop protocol.
 | 42730 UDP | playback media (PC → phone); 4-byte playback-id registration (phone → PC) | both |
 | 42731 TCP | v2 downlink for loopback / `adb reverse` (u32 id, then u16 len + frame) | PC → phone |
 | 42732 TCP/UDP | uplink media + 4-byte lane-id registration | phone → PC |
+| 42740 TCP (configurable) | optional Direct LAN: ADP/1 over plain TCP (host listens, one guest connects) | one host ↔ one guest |
+| 443 TCP (configurable) | optional cloud relay: ARP/1 over TLS (clients → server, outbound only) | client ↔ server |
+
+## Cloud relay (optional, 0.3.0)
+
+The optional cloud relay runs alongside the LAN server and never changes the
+LAN ports, handshake or datagram formats:
+
+- One outbound TLS/TCP connection per client to the `audiodrop-server` port
+  (default 443), TLS 1.2+ with AEAD suites, no ALPN. The server certificate is
+  signed by a private CA generated on the server; clients trust only the CA
+  carried in the invite code (`AD1.` + base64url JSON: host, port, CA, token)
+  and verify the connected host against the leaf SANs (DNS or IP).
+- Framing: `u32le len | u8 type | body`; control frames are protobuf
+  (`protos/relay.proto`), `MEDIA` frames are raw
+  `u16le stream_id | 14-byte v2 Opus header | Opus payload`. The relay only
+  forwards Opus frames (flags bit 3 set); it never transcodes, mixes or
+  rewrites seq/timestamp/payload. Token roles (`pub` / `sub`), per-connection
+  limits and per-room limits are enforced by the server; `relay/README.md`
+  documents the CLI, limits and tests.
+- Desktop and Android decode each subscribed stream locally (Opus decoder +
+  small jitter buffer + PLC), mix the selected streams to 48 kHz / 16-bit
+  stereo PCM and write it through a separate render sink (desktop
+  `render_manager`; Android `PcmSink`, optionally also the injection queue).
+- `audiodrop-agent` is an ordinary room participant for server-side audio
+  sources (`tone`, `wav48`, `exec` raw PCM pipe) and Ogg Opus recording.
+
+The Android cloud session runs in its own foreground service (`RelayService`,
+types `mediaPlayback|microphone|mediaProjection` declared dynamically as
+needed). With `CLOUD_RELAY` off (the default) no cloud socket, service or
+network callback exists.
+
+## Direct LAN (optional, 0.3.0)
+
+Direct LAN (`ADP/1`) is a server-less one-to-one transport for phone ↔ phone,
+PC ↔ PC and phone ↔ PC on the same network (Wi-Fi, hotspot, USB tethering,
+Ethernet cable or `adb reverse`). It is always available and changes nothing
+in the 42730 LAN mode or the cloud relay:
+
+- Plain TCP on one port (default `42740`); the host binds `0.0.0.0`, a single
+  guest connects. The host shows its local IPv4 addresses, the port and a
+  fresh 6-digit pairing code; the guest sends AUTH with that code, the host
+  answers WELCOME. A second connection while a guest is active is refused with
+  `ERROR{LIMIT_EXCEEDED}`. AUTH window 10 s, idle timeout 20 s, heartbeat 5 s.
+- The framing (`u32le len | u8 type | body`), the control messages
+  (`protos/relay.proto`: AUTH, WELCOME, PUBLISH_REQ, PUBLISH_RESULT,
+  UNPUBLISH, PING, PONG, ERROR) and the `MEDIA` body
+  (`u16le stream_id | 14-byte v2 Opus header | Opus payload`) are shared with
+  the cloud relay. Either side may publish one Opus stream at a time; the
+  receiver validates the request, assigns the stream id (`PUBLISH_RESULT`) and
+  feeds the received frames to the same decoder/jitter/mixer path used by the
+  cloud relay (desktop `relay_mixer`; Android `RelayMixer`), so listening and
+  Android injection behave identically.
+- The desktop app runs ADP/1 in `direct_peer.{hpp,cpp}` (asio) and adds a
+  **Direct** page; publishing reuses the Send-page capture tap (codec Opus).
+  Android adds `DirectClient` / `DirectService` (foreground service with the
+  same dynamic mediaPlayback/microphone/mediaProjection types) /
+  `DirectController` and a **直连 / Direct** bottom-navigation tab.
+- The transport is plaintext; the 6-digit code only prevents casual joins.

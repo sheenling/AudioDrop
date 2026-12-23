@@ -233,7 +233,7 @@ object UplinkController {
             state.inputDevice = null
             // Restore the phone speaker on disconnect too, or it stays muted until the user adjusts volume.
             if (source == Source.PLAYBACK) {
-                appContextRef?.let { PlaybackCapture.SpeakerMute.restore(it) }
+                appContextRef?.let { PlaybackCapture.SpeakerMute.restore(it, "uplink") }
             }
         }
         persist()
@@ -426,7 +426,7 @@ object UplinkController {
                 // Media stream only (ringer/alarms/calls unaffected), restored on stop; failures do
                 // not affect capture.
                 if (source == Source.PLAYBACK) {
-                    PlaybackCapture.SpeakerMute.mute(appContext)
+                    PlaybackCapture.SpeakerMute.mute(appContext, "uplink")
                 }
 
                 val cfg = appContext.networkConfigDataStore.data.first()
@@ -637,7 +637,7 @@ object UplinkController {
         state.warning = null
         // Restore the phone speaker when the playback lane stops (see PlaybackCapture.SpeakerMute).
         if (source == Source.PLAYBACK) {
-            PlaybackCapture.SpeakerMute.restore(context.applicationContext)
+            PlaybackCapture.SpeakerMute.restore(context.applicationContext, "uplink")
         }
         persist()
 
@@ -750,7 +750,7 @@ object UplinkController {
         // becomes visible: a new lane started right after seeing that state then cannot have its
         // fresh mute undone by this late old-session teardown.
         if (source == Source.PLAYBACK) {
-            appContextRef?.let { PlaybackCapture.SpeakerMute.restore(it) }
+            appContextRef?.let { PlaybackCapture.SpeakerMute.restore(it, "uplink") }
         }
         val state = lane(source)
         // Compose state must be written on main; this runs on the lane's IO scope.

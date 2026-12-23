@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VolumeUp
@@ -58,7 +59,13 @@ sealed class Route {
     data object Audio : Route()
 
     @Serializable
+    data object Direct : Route()
+
+    @Serializable
     data object Settings : Route()
+
+    @Serializable
+    data object Cloud : Route()
 }
 
 data class TopLevelRoute(val label: String, val icon: ImageVector, val route: Route)
@@ -70,6 +77,7 @@ fun MainScreen() {
         TopLevelRoute(context.getString(R.string.label_home), Icons.Default.Home, Route.Home),
         TopLevelRoute(context.getString(R.string.label_inject), Icons.Default.Mic, Route.Inject),
         TopLevelRoute(context.getString(R.string.label_audio), Icons.Default.VolumeUp, Route.Audio),
+        TopLevelRoute(context.getString(R.string.label_direct), Icons.Default.Lan, Route.Direct),
         TopLevelRoute(context.getString(R.string.label_settings), Icons.Default.Settings, Route.Settings),
     )
 
@@ -109,7 +117,13 @@ fun MainScreen() {
             composable<Route.Home> { HomeScreen() }
             composable<Route.Inject> { InjectScreen() }
             composable<Route.Audio> { AudioScreen() }
-            composable<Route.Settings> { SettingsScreen() }
+            composable<Route.Direct> { DirectScreen() }
+            composable<Route.Settings> {
+                SettingsScreen(onOpenCloud = { navController.navigate(Route.Cloud) })
+            }
+            composable<Route.Cloud> {
+                CloudScreen(onBack = { navController.popBackStack() })
+            }
         }
     }
 }

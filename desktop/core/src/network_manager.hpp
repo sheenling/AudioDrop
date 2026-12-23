@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -189,7 +190,12 @@ public:
         }
     }
 
-    static std::vector<std::string> get_address_list();
+    /**
+     * Local IPv4 addresses, routed/best interface first. Link-local 169.254.x.x (APIPA, e.g. a
+     * direct PC-to-PC Ethernet cable with no DHCP) is only listed when include_link_local is true
+     * and is placed after every other address. Loopback is never listed.
+     */
+    static std::vector<std::string> get_address_list(bool include_link_local = false);
     static std::string get_default_address();
 private:
     static std::string select_default_address(const std::vector<std::string>& address_list);
@@ -315,6 +321,14 @@ public:
     void broadcast_audio_data(const char* data, size_t count, int block_align);
     /** v2 capture-side entry: one complete 14-byte-header frame + its PCM payload (for v1 / PCM fallback). */
     void broadcast_v2_frame(const uint8_t* frame, size_t frame_len, const uint8_t* pcm, size_t pcm_len, uint8_t flags);
+
+    /**
+     * Optional tap for v2 capture frames (used by the cloud relay publisher). Called synchronously
+     * on the capture thread before the frame is handed to the network thread; it must not block
+     * or throw. Null by default, so LAN behaviour is unchanged when no tap is installed.
+     */
+    using v2_frame_tap_t = std::function<void(const uint8_t* frame, size_t frame_len, uint8_t flags)>;
+    void set_v2_frame_tap(v2_frame_tap_t tap);
     /** Non-empty when the connected phone lacked Opus and the PC fell back to PCM. */
     std::string get_codec_notice() const;
     uint32_t get_peer_stats(int which) const;
@@ -372,6 +386,11 @@ private:
     std::vector<uint8_t> _pcm_fallback_carry;
     uint32_t _fb_seq = 0;
     uint32_t _fb_ts = 0;
+    // Optional cloud-publish tap for v2 frames. Held as a shared_ptr so the capture thread can
+    // take a local copy under the lock and run it without racing an unset on the UI thread.
+    mutable std::mutex _v2_tap_mutex;
+    std::shared_ptr<v2_frame_tap_t> _v2_tap;
+
     mutable std::mutex _notice_mutex;
     std::string _codec_notice;
     uint32_t _peer_stats_cache[6]{};

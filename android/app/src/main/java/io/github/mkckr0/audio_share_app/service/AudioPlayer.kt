@@ -70,6 +70,7 @@ import kotlinx.coroutines.plus
 import java.nio.ByteBuffer
 import io.github.mkckr0.audio_share_app.audio.Dsp
 import io.github.mkckr0.audio_share_app.audio.DspSettings
+import io.github.mkckr0.audio_share_app.audio.PcmSink
 import io.github.mkckr0.audio_share_app.audio.PlaybackCapture
 import io.github.mkckr0.audio_share_app.inject.InjectRuntime
 import kotlin.time.Duration.Companion.seconds
@@ -179,13 +180,21 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
         feedInjection = mode == AudioMode.INJECT || mode == AudioMode.BOTH
         wantsSpeaker = receiving && mode != AudioMode.INJECT
         // Start or park the media track with the mode, so INJECT-only does not leave a playing
-        // (and therefore mixed, and therefore wakelock-holding) silent track behind.
-        val track = _audioTrack
-        if (track != null) {
-            runCatching {
-                if (wantsSpeaker) track.play() else track.pause()
-            }.onFailure {
-                Log.w(tag, "track ${if (wantsSpeaker) "play" else "pause"} failed: ${it.message}")
+        // (and therefore mixed, and therefore wakelock-holding) silent track behind. v2 tracks live
+        // in the shared PcmSink (audio/PcmSink.kt); the legacy v1 track is still _audioTrack.
+        val sink = _sink
+        if (sink != null) {
+            sink.pcm.feedInjection = feedInjection
+            sink.pcm.wantsSpeaker = wantsSpeaker
+            sink.pcm.applyPlayState()
+        } else {
+            val track = _audioTrack
+            if (track != null) {
+                runCatching {
+                    if (wantsSpeaker) track.play() else track.pause()
+                }.onFailure {
+                    Log.w(tag, "track ${if (wantsSpeaker) "play" else "pause"} failed: ${it.message}")
+                }
             }
         }
         updateSpeakerMuteYield()
@@ -198,7 +207,7 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
      */
     private fun updateSpeakerMuteYield() {
         val audible = playing && wantsSpeaker
-        PlaybackCapture.SpeakerMute.setDownlinkActive(context.applicationContext, audible)
+        PlaybackCapture.SpeakerMute.setDownlinkActive(context.applicationContext, audible, "lan-player")
     }
 
     private var _audioTrack: AudioTrack? = null
@@ -425,6 +434,7 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
         Log.d(tag, "handleSetVolume $v")
         _uiVolume = v
         runCatching { _audioTrack?.setVolume(v) }
+        _sink?.pcm?.setVolume(v)
         return immediateVoidFuture()
     }
 
@@ -584,7 +594,7 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
      * touches the AudioTrack.
      */
     private inner class MediaSinkThread(
-        private val track: AudioTrack,
+        val pcm: PcmSink,
         private val jitter: JitterBuffer,
         private val decoder: OpusCodec.Decoder?,
         private val isOpus: Boolean,
@@ -596,7 +606,6 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
         @Volatile
         private var running = true
         private var thread: Thread? = null
-        private val direct = ByteBuffer.allocateDirect(4096).order(java.nio.ByteOrder.LITTLE_ENDIAN)
         private val outPcm = ByteArray(pcmFrameBytes)
         private val plcPcm = ByteArray(pcmFrameBytes)
         private val shortBuf = if (isOpus) ShortArray(frameFrames * 2) else ShortArray(0)
@@ -623,7 +632,7 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
         /** Stops the loop; pause() wakes a blocking write. The thread releases the track on exit. */
         fun requestStop() {
             running = false
-            runCatching { track.pause() }
+            pcm.halt()
             wake()
         }
 
@@ -845,38 +854,9 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
                         break
                     }
 
-                    if (feedInjection && InjectRuntime.isAttached) {
-                        InjectRuntime.feed(outPcm, 0, pcmLen)
-                    }
-                    if (wantsSpeaker) {
-                        // Audio page → speaker switches. The v2 sink (default PCM v2 and Opus) used
-                        // to write the decoded frame straight to AudioTrack, so the four speaker
-                        // switches only did anything on the legacy v1 path — a silently dead switch
-                        // on the default protocol. Process the 16-bit stereo frame in place AFTER
-                        // injection was fed (the mic path has its own Dsp.mic switches and must
-                        // stay unprocessed here).
-                        if (pcmLen >= 4 && Dsp.speaker.active) {
-                            Dsp.speaker.process(outPcm, pcmLen / 4)
-                        }
-                        direct.clear()
-                        direct.put(outPcm, 0, pcmLen)
-                        direct.flip()
-                        while (direct.hasRemaining() && running) {
-                            val written = runCatching {
-                                track.write(direct, direct.remaining(), AudioTrack.WRITE_BLOCKING)
-                            }.getOrElse { t ->
-                                Log.w(tag, "v2 track.write failed: ${t.message}")
-                                -1
-                            }
-                            if (written < 0) {
-                                droppedBytes += direct.remaining()
-                                break
-                            }
-                            if (written == 0) {
-                                Thread.sleep(1)
-                            }
-                        }
-                    }
+                    // Decoded PCM tail shared with the cloud mixer: injection gate → speaker DSP →
+                    // blocking AudioTrack write (audio/PcmSink.kt). The PcmSink keeps the old inline order.
+                    pcm.write(outPcm, pcmLen)
 
                     lastOutputNs = System.nanoTime()
                     nextDueNs += frameNs
@@ -916,9 +896,7 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
                 // concurrently. Always release, even when the loop exited through the catch: an
                 // unreleased AudioTrack held the audio focus and an output device until GC, and
                 // the decoder must be closed on the thread that used it.
-                runCatching { track.pause() }
-                runCatching { track.stop() }
-                runCatching { track.release() }
+                runCatching { pcm.release() }
                 Log.i(tag, "v2 sink track released")
                 runCatching { decoder?.close() }
             }
@@ -1239,143 +1217,82 @@ class AudioPlayer(val context: Context) : SimpleBasePlayer(Looper.getMainLooper(
             InjectRuntime.setSourceFormat(trackEncoding, 2, 48000)
             droppedBytes = 0
 
-            val minBufferSize = AudioTrack.getMinBufferSize(
-                48000, AudioFormat.CHANNEL_OUT_STEREO, trackEncoding
-            )
-            if (minBufferSize <= 0) {
-                Log.e(tag, "v2 getMinBufferSize=$minBufferSize")
-                failPlayback(context.getString(R.string.label_unsupported_format))
-                return
-            }
-
-            val audioConfig = context.audioConfigDataStore.data.first()
-            val bufferScale =
-                (audioConfig[floatPreferencesKey(AudioConfigKeys.BUFFER_SCALE)] ?: context.getFloat(
-                    R.string.default_buffer_scale
-                )).toInt().coerceAtLeast(1)
-            val lowLatency = context.appSettingsDataStore.data.first()[
-                booleanPreferencesKey(AppSettingsKeys.LOW_LATENCY)
-            ] ?: context.getBoolean(R.bool.default_low_latency)
-
-            val attributes = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                .apply {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
-                        setSpatializationBehavior(AudioAttributes.SPATIALIZATION_BEHAVIOR_NEVER)
-                    }
-                }
-                .build()
-            val audioFormat = AudioFormat.Builder()
-                .setEncoding(trackEncoding)
-                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                .setSampleRate(48000)
-                .build()
-
-            // Same rule as the v1 path: only take the low-latency builder result when Android
-            // actually kept PERFORMANCE_MODE_LOW_LATENCY. Otherwise release it and use the normal
-            // fallback built with bufferScale, so the buffer slider is not silently ignored.
-            val lowLatencyCandidate = if (lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                runCatching {
-                    AudioTrack.Builder()
-                        .setAudioAttributes(attributes)
-                        .setAudioFormat(audioFormat)
-                        .setBufferSizeInBytes(minBufferSize)
-                        .setTransferMode(AudioTrack.MODE_STREAM)
-                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                        .build()
-                }.onFailure { Log.w(tag, "v2 low-latency track refused: ${it.message}") }
-                    .getOrNull()
-                    ?.takeIf { it.state == AudioTrack.STATE_INITIALIZED }
-            } else {
-                null
-            }
-            val lowLatencyGranted = lowLatencyCandidate != null &&
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                runCatching { lowLatencyCandidate.performanceMode }
-                    .getOrDefault(AudioTrack.PERFORMANCE_MODE_NONE) ==
-                AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
-            if (lowLatencyCandidate != null && !lowLatencyGranted) {
-                Log.w(tag, "v2 low-latency track granted, but the system chose a normal path; rebuilding normal track")
-                runCatching { lowLatencyCandidate.release() }
-            }
-            val lowLatencyTrack = if (lowLatencyGranted) lowLatencyCandidate else null
-            val track = lowLatencyTrack ?: buildTrackWithBufferFallback(
-                attributes, audioFormat, minBufferSize, bufferScale
+            // Shared v2 sink (audio/PcmSink.kt): 48 kHz / stereo / 16-bit AudioTrack built with the
+            // buffer-scale and low-latency candidate rules, volume and LoudnessEnhancer setup.
+            // MediaSinkThread owns it from here and releases it in its finally block.
+            val pcmSink = PcmSink.create(
+                context,
+                tag ?: "AudioPlayer",
+                volumeOverride = _uiVolume,
+                onDropped = { droppedBytes = it },
             ) ?: run {
                 failPlayback(context.getString(R.string.label_unsupported_format))
                 return
             }
-            _audioTrack = track
-            _adaptiveBuffer = null
-
-            val stored = audioConfig[floatPreferencesKey(AudioConfigKeys.VOLUME)]
-                ?: context.getFloat(R.string.default_volume)
-            track.setVolume(_uiVolume ?: stored)
-
-            val loudnessEnhancerGain =
-                (audioConfig[floatPreferencesKey(AudioConfigKeys.LOUDNESS_ENHANCER)]
-                    ?: context.getFloat(R.string.default_loudness_enhancer)).toInt()
-            if (loudnessEnhancerGain > 0) {
-                runCatching {
-                    _loudnessEnhancer = LoudnessEnhancer(track.audioSessionId)
-                    loudnessEnhancer?.setTargetGain(loudnessEnhancerGain)
-                    loudnessEnhancer?.setEnabled(true)
-                }.onFailure {
-                    Log.w(tag, "v2 LoudnessEnhancer unavailable: ${it.message}")
-                    _loudnessEnhancer = null
+            // Everything between creating the sink and handing it to the sink thread must not leak
+            // the native AudioTrack / Opus decoder if a suspend read or allocation throws.
+            var opusDecoder: OpusCodec.Decoder? = null
+            var jitterTarget = 0
+            val sink: MediaSinkThread
+            try {
+                _adaptiveBuffer = null
+                if (isOpus) {
+                    if (!OpusCodec.isAvailable(context)) {
+                        pcmSink.release()
+                        failPlayback(context.getString(R.string.label_unsupported_format))
+                        return
+                    }
+                    val dec = runCatching { OpusCodec.Decoder(48000, 2) }.getOrNull()
+                    if (dec == null) {
+                        pcmSink.release()
+                        failPlayback(context.getString(R.string.label_unsupported_format))
+                        return
+                    }
+                    opusDecoder = dec
+                    _opusDecoder = dec
                 }
+
+                val audioConfig = context.audioConfigDataStore.data.first()
+                val pcmFrameBytes = frameFrames * 2 * 2
+                jitterTarget = (audioConfig[floatPreferencesKey(AudioConfigKeys.JITTER_MS)]
+                    ?: context.getFloat(R.string.default_jitter_ms)).toInt().coerceIn(5, 80)
+                // Keep at least 20 ms of headroom above the configured target so the PC's
+                // drift controller can see overfill even when the target is at the 80 ms top end.
+                val jitterMaxMs = (jitterTarget + 20).coerceIn(80, 120)
+                val jitter = JitterBuffer(frameMs, jitterTarget, jitterMaxMs)
+                _jitter = jitter
+                // Push the current routing gates into the sink before the first frame arrives; every
+                // later mode/receiving change goes through refreshInjectionGate().
+                pcmSink.feedInjection = feedInjection
+                pcmSink.wantsSpeaker = wantsSpeaker
+                sink = MediaSinkThread(pcmSink, jitter, opusDecoder, isOpus, frameFrames, pcmFrameBytes,
+                    wireEncoding.bytesPerSample, wireEncoding.isFloat)
+                _sink = sink
+            } catch (t: Throwable) {
+                // Exception path only (the early returns above released the sink themselves): roll
+                // back the fields and release the decoder + sink, which are still owned by this thread.
+                _sink = null
+                _jitter = null
+                _opusDecoder = null
+                runCatching { opusDecoder?.close() }
+                runCatching { pcmSink.release() }
+                throw t
             }
-            val effectiveLowLatency = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                runCatching { track.performanceMode }.getOrDefault(AudioTrack.PERFORMANCE_MODE_NONE) ==
-                AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
 
-            _opusDecoder?.close()
-            _opusDecoder = null
-            if (isOpus) {
-                if (!OpusCodec.isAvailable(context)) {
-                    failPlayback(context.getString(R.string.label_unsupported_format))
-                    return
-                }
-                val dec = runCatching { OpusCodec.Decoder(48000, 2) }.getOrNull()
-                if (dec == null) {
-                    failPlayback(context.getString(R.string.label_unsupported_format))
-                    return
-                }
-                _opusDecoder = dec
-            }
-
-            val pcmFrameBytes = frameFrames * 2 * 2
-            val jitterTarget = (audioConfig[floatPreferencesKey(AudioConfigKeys.JITTER_MS)]
-                ?: context.getFloat(R.string.default_jitter_ms)).toInt().coerceIn(5, 80)
-            // Keep at least 20 ms of headroom above the configured target so the PC's
-            // drift controller can see overfill even when the target is at the 80 ms top end.
-            val jitterMaxMs = (jitterTarget + 20).coerceIn(80, 120)
-            val jitter = JitterBuffer(frameMs, jitterTarget, jitterMaxMs)
-            _jitter = jitter
-            val sink = MediaSinkThread(track, jitter, _opusDecoder, isOpus, frameFrames, pcmFrameBytes,
-                wireEncoding.bytesPerSample, wireEncoding.isFloat)
-            _sink = sink
-
-            val actualBufferBytes = runCatching { track.bufferSizeInFrames * 4 }
-                .getOrDefault(minBufferSize * bufferScale)
+            val sinkInfo = pcmSink.info
             trackInfo = TrackInfo(
                 encoding = trackEncoding,
                 channels = 2,
                 sampleRate = 48000,
-                bufferBytes = actualBufferBytes,
-                lowLatencyRequested = lowLatency,
-                lowLatencyActive = effectiveLowLatency,
+                bufferBytes = sinkInfo.bufferBytes,
+                lowLatencyRequested = sinkInfo.lowLatencyRequested,
+                lowLatencyActive = sinkInfo.lowLatencyActive,
                 codec = codecName,
                 frameMs = frameMs,
                 jitterMs = jitterTarget,
                 wireEncoding = wireEncoding.name,
             )
-            if (wantsSpeaker) {
-                track.play()
-            } else {
-                track.pause()
-            }
+            pcmSink.applyPlayState()
             sink.start()
         }
 

@@ -193,11 +193,12 @@ fun SettingSwitch(
     onCheckedChange: (Boolean) -> Unit,
     summary: String? = null,
     icon: ImageVector? = null,
+    enabled: Boolean = true,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
             .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -230,6 +231,7 @@ fun SettingSwitch(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+            enabled = enabled,
             modifier = Modifier.padding(start = 12.dp),
         )
     }

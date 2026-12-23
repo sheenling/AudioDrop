@@ -6,7 +6,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum macOS version" FORCE)
 endif()
 
-project(audiodrop VERSION 0.2.1 LANGUAGES CXX)
+project(audiodrop VERSION 0.3.0 LANGUAGES CXX)
 
 if(APPLE)
     enable_language(OBJCXX)
@@ -18,6 +18,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Protobuf CONFIG REQUIRED)
+find_package(OpenSSL REQUIRED)
 find_package(asio CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(fmt CONFIG REQUIRED)
@@ -28,6 +29,7 @@ find_path(SOXR_INCLUDE_DIR NAMES soxr.h REQUIRED)
 find_library(SOXR_LIBRARY NAMES soxr REQUIRED)
 
 protobuf_generate_cpp(PROTO_SRCS PROTO_HDRS ../../protos/client.proto)
+protobuf_generate_cpp(RELAY_PROTO_SRCS RELAY_PROTO_HDRS ../../protos/relay.proto)
 
 set(CORE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../core/src)
 
@@ -42,9 +44,13 @@ if(APPLE)
         ${CORE_DIR}/pcm_v2.cpp
         ${CORE_DIR}/opus_codec.cpp
         ${CORE_DIR}/uplink_jitter.cpp
+        ${CORE_DIR}/relay_client.cpp
+        ${CORE_DIR}/relay_mixer.cpp
+        ${CORE_DIR}/direct_peer.cpp
         ${CORE_DIR}/macos/audio_manager_impl.mm
         ${CORE_DIR}/macos/render_manager_impl.mm
         ${PROTO_SRCS}
+        ${RELAY_PROTO_SRCS}
     )
 
     # Our own Objective-C++ (AppKit / ScreenCaptureKit / AUHAL) is ARC-managed. The imgui
@@ -95,6 +101,8 @@ if(APPLE)
         Opus::opus
         ${SOXR_LIBRARY}
         asio::asio
+        OpenSSL::SSL
+        OpenSSL::Crypto
         spdlog::spdlog_header_only
         protobuf::libprotobuf
         imgui::imgui
@@ -126,9 +134,13 @@ else()
         ${CORE_DIR}/pcm_v2.cpp
         ${CORE_DIR}/opus_codec.cpp
         ${CORE_DIR}/uplink_jitter.cpp
+        ${CORE_DIR}/relay_client.cpp
+        ${CORE_DIR}/relay_mixer.cpp
+        ${CORE_DIR}/direct_peer.cpp
         ${CORE_DIR}/win32/audio_manager_impl.cpp
         ${CORE_DIR}/win32/render_manager_impl.cpp
         ${PROTO_SRCS}
+        ${RELAY_PROTO_SRCS}
     )
 
     target_include_directories(audiodrop PRIVATE
@@ -146,6 +158,8 @@ else()
         Opus::opus
         ${SOXR_LIBRARY}
         asio::asio
+        OpenSSL::SSL
+        OpenSSL::Crypto
         spdlog::spdlog_header_only
         protobuf::libprotobuf
         imgui::imgui
@@ -170,6 +184,106 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pcm_v2_test.cpp")
     else()
         target_compile_definitions(pcm_v2_test PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
         target_link_libraries(pcm_v2_test PRIVATE Opus::opus ${SOXR_LIBRARY} spdlog::spdlog_header_only fmt::fmt winmm)
+    endif()
+endif()
+
+# Relay framing / invite helpers test (desktop/tests/relay_frame_test.cpp). No sockets are opened.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/relay_frame_test.cpp")
+    add_executable(relay_frame_test
+        ../tests/relay_frame_test.cpp
+        ${CORE_DIR}/relay_client.cpp
+        ${CORE_DIR}/pcm_v2.cpp
+        ${CORE_DIR}/opus_codec.cpp
+        ${RELAY_PROTO_SRCS}
+    )
+    target_include_directories(relay_frame_test PRIVATE
+        ${CORE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../core
+        ${CMAKE_CURRENT_BINARY_DIR}
+        ${SOXR_INCLUDE_DIR}
+    )
+    target_link_libraries(relay_frame_test PRIVATE
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        protobuf::libprotobuf
+        Opus::opus
+        ${SOXR_LIBRARY}
+        asio::asio
+        spdlog::spdlog_header_only
+        fmt::fmt
+        Threads::Threads
+    )
+    if(NOT APPLE)
+        target_compile_definitions(relay_frame_test PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_link_libraries(relay_frame_test PRIVATE ws2_32 mswsock)
+    endif()
+endif()
+
+# Loopback TLS session test (desktop/tests/relay_loopback_test.cpp): a minimal OpenSSL ARP/1
+# server on 127.0.0.1 drives the real relay_client end to end, including negative CA/IP checks.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/relay_loopback_test.cpp")
+    add_executable(relay_loopback_test
+        ../tests/relay_loopback_test.cpp
+        ${CORE_DIR}/relay_client.cpp
+        ${CORE_DIR}/pcm_v2.cpp
+        ${CORE_DIR}/opus_codec.cpp
+        ${RELAY_PROTO_SRCS}
+    )
+    target_include_directories(relay_loopback_test PRIVATE
+        ${CORE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../core
+        ${CMAKE_CURRENT_BINARY_DIR}
+        ${SOXR_INCLUDE_DIR}
+    )
+    target_link_libraries(relay_loopback_test PRIVATE
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        protobuf::libprotobuf
+        Opus::opus
+        ${SOXR_LIBRARY}
+        asio::asio
+        spdlog::spdlog_header_only
+        fmt::fmt
+        Threads::Threads
+    )
+    if(NOT APPLE)
+        target_compile_definitions(relay_loopback_test PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_link_libraries(relay_loopback_test PRIVATE ws2_32 mswsock crypt32)
+    endif()
+endif()
+
+# Direct LAN (ADP/1) loopback test (desktop/tests/direct_loopback_test.cpp): real sockets on
+# 127.0.0.1 drive host/guest direct_peer instances plus a raw-socket peer for protocol errors.
+# direct_peer.cpp reuses relay::frame helpers from relay_client.cpp (which needs OpenSSL).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tests/direct_loopback_test.cpp")
+    add_executable(direct_loopback_test
+        ../tests/direct_loopback_test.cpp
+        ${CORE_DIR}/direct_peer.cpp
+        ${CORE_DIR}/relay_client.cpp
+        ${CORE_DIR}/pcm_v2.cpp
+        ${CORE_DIR}/opus_codec.cpp
+        ${RELAY_PROTO_SRCS}
+    )
+    target_include_directories(direct_loopback_test PRIVATE
+        ${CORE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../core
+        ${CMAKE_CURRENT_BINARY_DIR}
+        ${SOXR_INCLUDE_DIR}
+    )
+    target_link_libraries(direct_loopback_test PRIVATE
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        protobuf::libprotobuf
+        Opus::opus
+        ${SOXR_LIBRARY}
+        asio::asio
+        spdlog::spdlog_header_only
+        fmt::fmt
+        Threads::Threads
+    )
+    if(NOT APPLE)
+        target_compile_definitions(direct_loopback_test PRIVATE _UNICODE UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_link_libraries(direct_loopback_test PRIVATE ws2_32 mswsock crypt32)
     endif()
 endif()
 

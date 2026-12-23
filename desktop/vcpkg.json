@@ -1,9 +1,10 @@
 ﻿{
   "name": "audiodrop-desktop",
-  "version-string": "0.2.1",
+  "version-string": "0.3.0",
   "builtin-baseline": "a06f181f28277b10436c3d239af078d6d0c1bc32",
   "dependencies": [
     "asio",
+    "openssl",
     "spdlog",
     "fmt",
     "protobuf",

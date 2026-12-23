@@ -36,8 +36,8 @@ android {
         // Shizuku's api aar declares minSdk 24; injection itself needs Android 12 (see InjectRuntime).
         minSdk = 24
         targetSdk = 35
-        versionCode = 3018
-        versionName = "0.2.1"
+        versionCode = 3019
+        versionName = "0.3.0"
         base.archivesName = "${rootProject.name}-$versionName"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -99,6 +99,14 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    // DirectClient only calls android.util.Log, whose default android.jar stub throws in local
+    // JVM tests; returning default values lets DirectClientLoopbackTest run the real sockets.
+    testOptions {
+        unitTests {
+            isReturnDefaultValues = true
+        }
     }
 
     sourceSets {

@@ -1,0 +1,22 @@
+[Unit]
+Description=AudioDrop Relay agent (server-side audio sources and recorder)
+Documentation=file:///opt/audiodrop/README.txt
+After=network-online.target audiodrop-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=audiodrop
+Group=audiodrop
+ExecStart="/opt/audiodrop/bin/audiodrop-agent" --config /etc/audiodrop/agent.json
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/audiodrop
+Restart=on-failure
+RestartSec=2
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=multi-user.target

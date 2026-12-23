@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <ctime>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -37,8 +39,11 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 
 #include "audio_manager.hpp"
 #include "client.pb.h"
+#include "direct_peer.hpp"
 #include "network_manager.hpp"
 #include "pcm_v2.hpp"
+#include "relay_client.hpp"
+#include "relay_mixer.hpp"
 
 #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/spdlog.h>
@@ -175,6 +180,23 @@ struct Settings {
     int uplink_mic_gain = 100;
     int uplink_out_volume = 100;
     int uplink_out_gain = 100;
+    // Cloud relay (AudioDrop Relay, optional; off by default). The token is a credential: it
+    // lives in settings.ini beside the other settings and is never written to the log.
+    bool cloud_relay_enabled = false;
+    std::string cloud_host;
+    int cloud_port = 443;
+    std::string cloud_ca_b64; // standard base64 (with padding) of the CA certificate DER
+    std::string cloud_token;  // ad1.<payload>.<signature>
+    int cloud_listen_mode = 0; // relay_mixer::listen_mode: 0 single, 1 mix all, 2 server source
+    int cloud_single_stream = 0;
+    bool cloud_publish = false;
+    // Direct LAN (ADP/1, plain TCP, one-to-one; always available, no master switch). The pairing
+    // code is a casual access gate for joining, not a secret credential.
+    int direct_port = 42740;      // host listen port
+    std::string direct_host;      // guest target (IPv4 literal or host name)
+    int direct_peer_port = 42740; // guest target port
+    std::string direct_code;      // guest pairing code
+    bool direct_publish = false;  // publish local capture to the direct peer
 };
 
 static Settings g_set;
@@ -194,6 +216,25 @@ struct ActiveSession {
     int codec = 0;
 };
 static ActiveSession g_active;
+
+// Settings strings (host name, pairing code) come from settings.ini and text fields: trim ASCII
+// whitespace and cap the length so a stray newline or megabyte of text never reaches the wire.
+static std::string trim_cap_ascii(const std::string& s, size_t max_len)
+{
+    size_t a = 0;
+    size_t b = s.size();
+    while (a < b && static_cast<unsigned char>(s[a]) <= 0x20) {
+        ++a;
+    }
+    while (b > a && static_cast<unsigned char>(s[b - 1]) <= 0x20) {
+        --b;
+    }
+    std::string out = s.substr(a, b - a);
+    if (out.size() > max_len) {
+        out.resize(max_len);
+    }
+    return out;
+}
 
 // All UI text goes through T(): Chinese first, English second. Keeping the pair at the call site
 // (instead of a key/lookup table) means a missing translation is impossible and the two strings
@@ -220,7 +261,7 @@ static std::wstring tw(const char* utf8)
 #endif
 
 // Shown in the sidebar and the About card; kept in one place so the two can never drift.
-static const char* const kAppVersion = "0.2.1";
+static const char* const kAppVersion = "0.3.0";
 // The releases page is the one "where do I get updates" answer the app gives.
 #ifdef _WIN32
 static const wchar_t* const kReleasesUrl = L"https://github.com/sheenling/AudioDrop/releases";
@@ -229,6 +270,55 @@ static const char* const kReleasesUrl = "https://github.com/sheenling/AudioDrop/
 #endif
 static std::shared_ptr<audio_manager> g_audio;
 static std::shared_ptr<network_manager> g_net;
+
+// Cloud relay objects exist only while the master toggle (cloud_relay=1) is on.
+static std::shared_ptr<relay::relay_client> g_relay;
+static std::shared_ptr<relay_mixer> g_mixer;
+struct CloudState {
+    bool have_invite = false;
+    relay::invite_info invite;
+    std::string invite_error;
+    bool connect_wanted = false; // user pressed Connect; cleared by Disconnect / toggle off
+    std::string publish_note;    // transient hint after auto-switching capture to Opus
+    std::string last_publish_kind;
+    std::string last_publish_label;
+} g_cloud;
+static relay::relay_client::snapshot_t g_cloud_snap;
+static relay_mixer::stats_t g_cloud_mix;
+
+// Direct LAN (ADP/1): always available; objects are created lazily on the first host/join action
+// and kept (stopped/reusable) until app exit.
+static std::shared_ptr<direct::direct_peer> g_direct;
+static std::shared_ptr<relay_mixer> g_direct_mixer;
+struct DirectUi {
+    bool want_active = false;   // user asked for a host/guest session (cleared on stop, disconnect or failure)
+    bool host_mode = false;     // mode of the active / last session started from this UI
+    uint16_t listen_port = 0;   // host session parameters (kept so the code stays visible while hosting)
+    std::string pairing_code;   // host pairing code generated at start_host; never logged
+    std::string join_host;      // guest session parameters used by the active / last join
+    uint16_t join_port = 0;
+    std::string join_code;
+    std::string publish_note;   // transient hint after auto-switching capture to Opus
+    std::string last_publish_kind;
+    std::string last_publish_label;
+    // Local IPv4 addresses for the Host card (includes link-local 169.254.x.x), refreshed lazily.
+    std::vector<std::string> local_addrs;
+    double addrs_refresh_at = 0.0;
+    uint64_t last_failed_seq = 0; // snapshot().state_seq of the last failure already handled
+} g_direct_ui;
+static direct::direct_peer::snapshot_t g_direct_snap;
+static relay_mixer::stats_t g_direct_mix;
+
+static void cloud_ensure();
+static void cloud_shutdown_all();
+static void cloud_poll();
+static void cloud_apply_mixer_selection();
+static void publish_tap_apply();
+static void direct_ensure();
+static void direct_shutdown_all();
+static void direct_poll();
+static void direct_apply_publish();
+static void poll_links();
 
 static std::vector<std::pair<std::string, std::string>> g_endpoints; // id, name
 // Render endpoints for the uplink. Kept separate from g_endpoints because the Source page may be
@@ -380,7 +470,7 @@ static void load_config()
         auto k = line.substr(0, eq);
         auto v = line.substr(eq + 1);
         if (k == "page") {
-            g_set.page = std::clamp(std::atoi(v.c_str()), 0, 4);
+            g_set.page = std::clamp(std::atoi(v.c_str()), 0, 6);
         } else if (k == "endpoint") {
             g_set.endpoint_id = v;
         } else if (k == "encoding") {
@@ -436,8 +526,40 @@ static void load_config()
             g_set.uplink_out_volume = std::clamp(std::atoi(v.c_str()), 0, 200);
         } else if (k == "uplink_out_gain") {
             g_set.uplink_out_gain = std::clamp(std::atoi(v.c_str()), 0, 300);
+        } else if (k == "cloud_relay") {
+            g_set.cloud_relay_enabled = v == "1";
+        } else if (k == "cloud_host") {
+            g_set.cloud_host = v;
+        } else if (k == "cloud_port") {
+            g_set.cloud_port = std::clamp(std::atoi(v.c_str()), 1, 65535);
+        } else if (k == "cloud_ca") {
+            g_set.cloud_ca_b64 = v;
+        } else if (k == "cloud_token") {
+            g_set.cloud_token = v;
+        } else if (k == "cloud_listen_mode") {
+            g_set.cloud_listen_mode = std::clamp(std::atoi(v.c_str()), 0, 2);
+        } else if (k == "cloud_single_stream") {
+            g_set.cloud_single_stream = std::clamp(std::atoi(v.c_str()), 0, 65535);
+        } else if (k == "cloud_publish") {
+            g_set.cloud_publish = v == "1";
+        } else if (k == "direct_port") {
+            g_set.direct_port = std::clamp(std::atoi(v.c_str()), 1, 65535);
+        } else if (k == "direct_host") {
+            g_set.direct_host = trim_cap_ascii(v, 255);
+        } else if (k == "direct_peer_port") {
+            g_set.direct_peer_port = std::clamp(std::atoi(v.c_str()), 1, 65535);
+        } else if (k == "direct_code") {
+            g_set.direct_code = trim_cap_ascii(v, 32);
+        } else if (k == "direct_publish") {
+            g_set.direct_publish = v == "1";
         }
     }
+    // Page 5 is Direct (always present); page 6 is Cloud and only exists while its master toggle is on.
+    if (g_set.page > 6 || (g_set.page == 6 && !g_set.cloud_relay_enabled)) {
+        g_set.page = 0;
+    }
+    g_set.direct_host = trim_cap_ascii(g_set.direct_host, 255);
+    g_set.direct_code = trim_cap_ascii(g_set.direct_code, 32);
 }
 
 static std::string serialize_config()
@@ -464,6 +586,19 @@ static std::string serialize_config()
     out << "uplink_mic_gain=" << g_set.uplink_mic_gain << "\n";
     out << "uplink_out_volume=" << g_set.uplink_out_volume << "\n";
     out << "uplink_out_gain=" << g_set.uplink_out_gain << "\n";
+    out << "cloud_relay=" << (g_set.cloud_relay_enabled ? 1 : 0) << "\n";
+    out << "cloud_host=" << g_set.cloud_host << "\n";
+    out << "cloud_port=" << g_set.cloud_port << "\n";
+    out << "cloud_ca=" << g_set.cloud_ca_b64 << "\n";
+    out << "cloud_token=" << g_set.cloud_token << "\n";
+    out << "cloud_listen_mode=" << g_set.cloud_listen_mode << "\n";
+    out << "cloud_single_stream=" << g_set.cloud_single_stream << "\n";
+    out << "cloud_publish=" << (g_set.cloud_publish ? 1 : 0) << "\n";
+    out << "direct_port=" << g_set.direct_port << "\n";
+    out << "direct_host=" << g_set.direct_host << "\n";
+    out << "direct_peer_port=" << g_set.direct_peer_port << "\n";
+    out << "direct_code=" << g_set.direct_code << "\n";
+    out << "direct_publish=" << (g_set.direct_publish ? 1 : 0) << "\n";
     return out.str();
 }
 
@@ -685,6 +820,8 @@ static void server_start()
     g_net->set_uplink_gain(1, g_set.uplink_out_gain / 100.0f);
     try {
         g_net->start_server(g_set.host, (uint16_t)g_set.port, cfg);
+        // Attach the shared publish tap (Cloud and/or Direct) only after the capture/server is running.
+        publish_tap_apply();
         g_active.valid = true;
         g_active.host = g_set.host;
         g_active.port = g_set.port;
@@ -706,6 +843,9 @@ static void server_start()
 static void server_stop()
 {
     if (g_net) {
+        // Detach the shared publish tap (Cloud and/or Direct) before capture stops; safe while
+        // frames are in flight.
+        g_net->set_v2_frame_tap(nullptr);
         try {
             g_net->stop_server();
         } catch (const std::exception& e) {
@@ -713,6 +853,462 @@ static void server_stop()
         }
     }
     g_active = ActiveSession{};
+}
+
+// ---------------------------------------------------------------- cloud relay lifecycle
+static const char* cloud_device_name()
+{
+#ifdef _WIN32
+    return "Windows desktop";
+#else
+    return "macOS desktop";
+#endif
+}
+
+static std::string cloud_source_kind()
+{
+    return g_set.source_kind == 1 ? "mic" : "device";
+}
+
+static std::string cloud_publish_label()
+{
+    return std::string(cloud_device_name()) + (g_set.source_kind == 1 ? " microphone" : " audio");
+}
+
+// Rebuilds g_cloud.invite from the persisted host/port/CA/token fields.
+static bool cloud_load_invite_from_settings()
+{
+    g_cloud.have_invite = false;
+    g_cloud.invite = relay::invite_info{};
+    g_cloud.invite_error.clear();
+    if (g_set.cloud_host.empty() || g_set.cloud_ca_b64.empty() || g_set.cloud_token.empty()) {
+        return false;
+    }
+    relay::invite_info inv;
+    std::string err;
+    const int port = std::clamp(g_set.cloud_port, 1, 65535);
+    if (!relay::build_invite(g_set.cloud_host, (uint16_t)port, g_set.cloud_ca_b64, g_set.cloud_token, inv, &err)) {
+        g_cloud.invite_error = err;
+        return false;
+    }
+    g_cloud.invite = std::move(inv);
+    g_cloud.have_invite = true;
+    return true;
+}
+
+// network_manager holds a single capture-thread tap (v2_frame_tap), shared by Cloud publish and
+// Direct publish. One combined callback is installed while either side wants frames; it captures
+// shared_ptrs to both clients, and each push_published_frame is a thread-safe no-op when that
+// side is not publish-active. Swapping the tap while capture runs is safe (shared_ptr copy).
+static void publish_tap_apply()
+{
+    if (!g_net) {
+        return;
+    }
+    const bool cloud_on = g_set.cloud_relay_enabled && g_set.cloud_publish && g_relay;
+    const bool direct_on = g_set.direct_publish && g_direct;
+    if (cloud_on || direct_on) {
+        auto relay_client = cloud_on ? g_relay : nullptr;
+        auto direct_client = direct_on ? g_direct : nullptr;
+        g_net->set_v2_frame_tap([relay_client, direct_client](const uint8_t* frame, size_t len, uint8_t flags) {
+            if (relay_client) {
+                relay_client->push_published_frame(frame, len, flags);
+            }
+            if (direct_client) {
+                direct_client->push_published_frame(frame, len, flags);
+            }
+        });
+    } else {
+        g_net->set_v2_frame_tap(nullptr);
+    }
+}
+
+static void cloud_apply_publish()
+{
+    const bool on = g_set.cloud_relay_enabled && g_set.cloud_publish;
+    const std::string kind = cloud_source_kind();
+    const std::string label = cloud_publish_label();
+    if (g_relay) {
+        g_relay->set_publish(on, kind, label);
+    }
+    g_cloud.last_publish_kind = kind;
+    g_cloud.last_publish_label = label;
+    publish_tap_apply();
+}
+
+static void cloud_apply_mixer_selection()
+{
+    if (!g_mixer) {
+        return;
+    }
+    g_mixer->set_listen_mode((relay_mixer::listen_mode)std::clamp(g_set.cloud_listen_mode, 0, 2));
+    g_mixer->set_single_stream((uint32_t)std::max(0, g_set.cloud_single_stream));
+}
+
+static void cloud_create_objects()
+{
+    if (g_relay) {
+        return;
+    }
+    g_relay = std::make_shared<relay::relay_client>(cloud_device_name());
+    g_mixer = std::make_shared<relay_mixer>();
+    auto mixer = g_mixer;
+    // Media callback runs on the client's io thread; push_frame only enqueues (no blocking).
+    g_relay->set_media_callback([mixer](uint16_t stream_id, const uint8_t* v2, size_t len) {
+        mixer->push_frame(stream_id, v2, len);
+    });
+    // Runs on the mixer thread. g_relay stays valid until after mixer->stop() joins that thread.
+    g_mixer->set_subscribe_callback([](const std::vector<uint32_t>& ids) {
+        if (g_relay) {
+            g_relay->set_subscriptions(ids);
+        }
+    });
+    cloud_apply_mixer_selection();
+    g_cloud_snap = relay::relay_client::snapshot_t{};
+    g_cloud_mix = relay_mixer::stats_t{};
+}
+
+static void cloud_destroy_objects()
+{
+    // Order matters: clear the shared tap first (Direct may still publish), stop the mixer thread
+    // (it may still call g_relay), then stop the relay io thread, then drop both objects and
+    // rebuild the tap for Direct if Direct publish is still on.
+    const bool had_objects = g_relay || g_mixer;
+    if (g_net) {
+        g_net->set_v2_frame_tap(nullptr);
+    }
+    if (g_mixer) {
+        g_mixer->set_subscribe_callback(nullptr);
+        g_mixer->stop();
+    }
+    if (g_relay) {
+        g_relay->disconnect();
+        g_relay->shutdown();
+    }
+    g_relay.reset();
+    g_mixer.reset();
+    g_cloud.connect_wanted = false;
+    g_cloud_snap = relay::relay_client::snapshot_t{};
+    g_cloud_mix = relay_mixer::stats_t{};
+    if (had_objects) {
+        publish_tap_apply(); // re-installs a Direct-only tap if Direct publish is on
+    }
+}
+
+static void cloud_ensure()
+{
+    if (!g_set.cloud_relay_enabled) {
+        return;
+    }
+    cloud_create_objects();
+    if (!g_cloud.have_invite && g_cloud.invite_error.empty()) {
+        cloud_load_invite_from_settings();
+    }
+    cloud_apply_publish();
+}
+
+static void cloud_shutdown_all()
+{
+    cloud_destroy_objects();
+    g_cloud.invite_error.clear();
+}
+
+static void cloud_connect()
+{
+    if (!g_set.cloud_relay_enabled) {
+        return;
+    }
+    cloud_create_objects();
+    if (!g_cloud.have_invite) {
+        return;
+    }
+    g_cloud.connect_wanted = true;
+    cloud_apply_mixer_selection();
+    // Open the default render endpoint and start the 10 ms mixer thread. A device failure is
+    // kept in stats().error (shown on the Cloud page) and does not block publishing.
+    g_mixer->start("");
+    g_relay->connect(g_cloud.invite);
+    cloud_apply_publish();
+}
+
+static void cloud_disconnect()
+{
+    g_cloud.connect_wanted = false;
+    if (g_relay) {
+        g_relay->disconnect();
+    }
+    if (g_mixer) {
+        g_mixer->stop();
+    }
+}
+
+static std::string cloud_format_time(int64_t unix_sec)
+{
+    if (unix_sec <= 0) {
+        return T("未知", "unknown");
+    }
+    const std::time_t t = (std::time_t)unix_sec;
+    std::tm tm{};
+#ifdef _WIN32
+    if (localtime_s(&tm, &t) != 0) {
+        return T("未知", "unknown");
+    }
+#else
+    if (!localtime_r(&t, &tm)) {
+        return T("未知", "unknown");
+    }
+#endif
+    char buf[32] = {};
+    if (std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &tm) == 0) {
+        return T("未知", "unknown");
+    }
+    return buf;
+}
+
+static const char* cloud_state_label(relay::relay_client::state_t s)
+{
+    switch (s) {
+    case relay::relay_client::state_t::disconnected: return T("未连接", "Disconnected");
+    case relay::relay_client::state_t::connecting: return T("连接中…", "Connecting...");
+    case relay::relay_client::state_t::authenticating: return T("TLS 握手中 / 认证中…", "TLS handshake / authenticating...");
+    case relay::relay_client::state_t::connected: return T("已连接", "Connected");
+    case relay::relay_client::state_t::reconnecting: return T("重新连接中…", "Reconnecting...");
+    }
+    return T("未连接", "Disconnected");
+}
+
+static bool cloud_connection_busy(const relay::relay_client::snapshot_t& s)
+{
+    return s.state != relay::relay_client::state_t::disconnected;
+}
+
+// Shared by the cloud and Direct pages: convert a snapshot stream list for relay_mixer.
+template <typename Stream>
+static std::vector<relay_mixer::stream_desc> to_mixer_descs(const std::vector<Stream>& streams)
+{
+    std::vector<relay_mixer::stream_desc> descs;
+    descs.reserve(streams.size());
+    for (const auto& s : streams) {
+        relay_mixer::stream_desc d;
+        d.stream_id = s.stream_id;
+        d.identity = s.identity;
+        d.label = s.label;
+        d.source_kind = s.source_kind;
+        d.channels = s.channels;
+        d.frame_ms = s.frame_ms;
+        descs.push_back(std::move(d));
+    }
+    return descs;
+}
+
+// Called once per UI poll: refresh the snapshot, hand the stream list to the mixer and feed the
+// mixer's subscribe decision back to the relay client.
+static void cloud_poll()
+{
+    if (!g_set.cloud_relay_enabled || !g_relay || !g_mixer) {
+        return;
+    }
+    g_cloud_snap = g_relay->snapshot();
+    g_cloud_mix = g_mixer->stats();
+    // Follow a Send-page capture source change while publishing (source_kind / label).
+    if (g_set.cloud_publish &&
+        (cloud_source_kind() != g_cloud.last_publish_kind || cloud_publish_label() != g_cloud.last_publish_label)) {
+        cloud_apply_publish();
+    }
+    g_mixer->update_streams(to_mixer_descs(g_cloud_snap.streams), g_cloud_snap.own_stream_id);
+    // Clear a single-stream pick whose stream vanished (or became our own stream).
+    if (g_set.cloud_single_stream != 0 &&
+        g_cloud_snap.state == relay::relay_client::state_t::connected) {
+        bool found = false;
+        for (const auto& s : g_cloud_snap.streams) {
+            if ((int)s.stream_id == g_set.cloud_single_stream && s.stream_id != g_cloud_snap.own_stream_id) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            g_set.cloud_single_stream = 0;
+            g_mixer->set_single_stream(0);
+            save_config();
+        }
+    }
+}
+
+// ---------------------------------------------------------------- direct LAN lifecycle
+// Direct LAN has no subscription protocol: every received stream is rendered, and only received
+// remote ids are handed to the mixer (own_stream_id 0; our published id is the peer's id).
+static void direct_apply_mixer_mode()
+{
+    if (!g_direct_mixer) {
+        return;
+    }
+    g_direct_mixer->set_subscribe_callback(nullptr);
+    g_direct_mixer->set_listen_mode(relay_mixer::listen_mode::mix_all);
+    g_direct_mixer->set_single_stream(0);
+}
+
+static void direct_apply_publish()
+{
+    const bool on = g_set.direct_publish;
+    const std::string kind = cloud_source_kind();
+    const std::string label = cloud_publish_label();
+    if (g_direct) {
+        g_direct->set_publish(on, kind, label);
+    }
+    g_direct_ui.last_publish_kind = kind;
+    g_direct_ui.last_publish_label = label;
+    publish_tap_apply();
+}
+
+static void direct_create_objects()
+{
+    if (g_direct) {
+        return;
+    }
+    g_direct = std::make_shared<direct::direct_peer>(cloud_device_name());
+    g_direct_mixer = std::make_shared<relay_mixer>();
+    auto mixer = g_direct_mixer;
+    // Media callback runs on the peer's io thread; push_frame only enqueues (no blocking).
+    g_direct->set_media_callback([mixer](uint16_t stream_id, const uint8_t* v2, size_t len) {
+        mixer->push_frame(stream_id, v2, len);
+    });
+    direct_apply_mixer_mode();
+    g_direct_snap = direct::direct_peer::snapshot_t{};
+    g_direct_mix = relay_mixer::stats_t{};
+    // Apply the persisted publish preference (set_publish only records it while not connected).
+    direct_apply_publish();
+}
+
+static void direct_ensure()
+{
+    direct_create_objects();
+}
+
+static void direct_shutdown_all()
+{
+    g_direct_ui.want_active = false;
+    // Order matters: clear the shared tap first so the capture thread stops queueing into the
+    // objects we are about to stop (the tap's captured shared_ptrs keep an in-flight push valid),
+    // stop the mixer thread, then stop the direct io thread, then drop both objects and rebuild
+    // the tap for Cloud if Cloud publish is still on.
+    if (g_net) {
+        g_net->set_v2_frame_tap(nullptr);
+    }
+    if (g_direct_mixer) {
+        g_direct_mixer->stop();
+    }
+    if (g_direct) {
+        g_direct->disconnect();
+        g_direct->shutdown();
+    }
+    g_direct.reset();
+    g_direct_mixer.reset();
+    g_direct_snap = direct::direct_peer::snapshot_t{};
+    g_direct_mix = relay_mixer::stats_t{};
+    publish_tap_apply();
+}
+
+static void direct_start_host()
+{
+    direct_ensure();
+    const int port = std::clamp(g_set.direct_port, 1, 65535);
+    g_set.direct_port = port;
+    // A fresh code every time hosting starts (docs/20-direct-lan.md §3 step 1).
+    const std::string code = direct::direct_peer::generate_pairing_code();
+    g_direct_ui.want_active = true;
+    g_direct_ui.host_mode = true;
+    g_direct_ui.listen_port = (uint16_t)port;
+    g_direct_ui.pairing_code = code;
+    g_direct_ui.join_host.clear();
+    g_direct_ui.join_port = 0;
+    g_direct_ui.join_code.clear();
+    g_direct_ui.publish_note.clear();
+    direct_apply_mixer_mode();
+    g_direct_mixer->start("");
+    g_direct->start_host((uint16_t)port, code);
+    direct_apply_publish();
+    save_config();
+}
+
+static void direct_join()
+{
+    direct_ensure();
+    const std::string host = trim_cap_ascii(g_set.direct_host, 255);
+    const std::string code = trim_cap_ascii(g_set.direct_code, 32);
+    const int port = std::clamp(g_set.direct_peer_port, 1, 65535);
+    g_set.direct_host = host;
+    g_set.direct_code = code;
+    g_set.direct_peer_port = port;
+    g_direct_ui.want_active = true;
+    g_direct_ui.host_mode = false;
+    g_direct_ui.listen_port = 0;
+    g_direct_ui.pairing_code.clear();
+    g_direct_ui.join_host = host;
+    g_direct_ui.join_port = (uint16_t)port;
+    g_direct_ui.join_code = code;
+    g_direct_ui.publish_note.clear();
+    direct_apply_mixer_mode();
+    g_direct_mixer->start("");
+    // direct_peer validates host/port/code and reports failures through snapshot().last_error.
+    g_direct->connect(host, (uint16_t)port, code);
+    direct_apply_publish();
+    save_config();
+}
+
+static void direct_disconnect()
+{
+    g_direct_ui.want_active = false;
+    if (g_direct) {
+        g_direct->disconnect();
+    }
+    if (g_direct_mixer) {
+        g_direct_mixer->stop();
+    }
+}
+
+// Called once per UI poll: refresh the snapshot, stop the mixer after a NEW failure (state_seq
+// tells a fresh failure from the stale snapshot of the previous one while a retry is in flight),
+// follow capture-source changes while publishing, and feed received streams to the Direct mixer.
+static void direct_poll()
+{
+    if (!g_direct || !g_direct_mixer) {
+        return;
+    }
+    g_direct_snap = g_direct->snapshot();
+    g_direct_mix = g_direct_mixer->stats();
+    if (g_direct_snap.state == direct::direct_peer::state_t::failed &&
+        g_direct_snap.state_seq != g_direct_ui.last_failed_seq) {
+        g_direct_ui.last_failed_seq = g_direct_snap.state_seq;
+        if (g_direct_ui.want_active) {
+            // Bind error, wrong code, timeout, connection closed: free the render endpoint; the
+            // page shows the error and the start/join button again.
+            g_direct_ui.want_active = false;
+            g_direct_mixer->stop();
+        }
+    }
+    if (g_set.direct_publish &&
+        (cloud_source_kind() != g_direct_ui.last_publish_kind ||
+         cloud_publish_label() != g_direct_ui.last_publish_label)) {
+        direct_apply_publish();
+    }
+    // streams holds RECEIVED remote ids only; our published id is peer-local => own id 0.
+    g_direct_mixer->update_streams(to_mixer_descs(g_direct_snap.streams), 0);
+}
+
+// Polls both link objects at 10 Hz: snapshots (stream lists) go to the mixers, publish-source
+// changes are followed, and a failure stops the Direct mixer. Runs from the main loop, NOT from
+// draw_ui(): a window hidden to the tray or minimised skips drawing, but a running Cloud/Direct
+// session must still learn about new streams (the mixer drops frames of unknown ids).
+static void poll_links()
+{
+    static auto last = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (last.time_since_epoch().count() != 0 && now - last < std::chrono::milliseconds(100)) {
+        return;
+    }
+    last = now;
+    cloud_poll();
+    direct_poll();
 }
 
 // ---------------------------------------------------------------- fonts / style
@@ -1275,6 +1871,131 @@ static const char* sound_settings_label()
 #else
     return T("打开系统声音设置", "Open sound settings");
 #endif
+}
+
+// ---------------------------------------------------------------- shared cloud/direct cards
+template <typename Snap>
+static void draw_link_stats(const Snap& snap)
+{
+    char rtt[64];
+    if (snap.rtt_ms >= 0) {
+        snprintf(rtt, sizeof(rtt), "%d ms", snap.rtt_ms);
+    } else {
+        snprintf(rtt, sizeof(rtt), "%s", T("测量中", "measuring"));
+    }
+    char rx[80];
+    char tx[80];
+    snprintf(rx, sizeof(rx), "%.1f kB (%llu)", snap.rx_bytes / 1024.0, (unsigned long long)snap.rx_media_frames);
+    snprintf(tx, sizeof(tx), "%.1f kB (%llu)", snap.tx_bytes / 1024.0, (unsigned long long)snap.tx_media_frames);
+    ImGui::Text(T("延迟（RTT）：%s    心跳间隔：%u ms    会话：%llu", "RTT: %s    Heartbeat: %u ms    Session: %llu"),
+                rtt, snap.heartbeat_ms, (unsigned long long)snap.session_id);
+    ImGui::Text(T("接收：%s    发送：%s", "Received: %s    Sent: %s"), rx, tx);
+    ImGui::Text(T("发布丢帧（队列满丢最旧）：%llu    忽略的非 Opus 帧：%llu",
+                  "Publish drops (queue full, drop-oldest): %llu    Ignored non-Opus frames: %llu"),
+                (unsigned long long)snap.tx_dropped, (unsigned long long)snap.tx_ignored);
+}
+
+static void draw_mixer_status(const relay_mixer::stats_t& mix, relay_mixer* mixer)
+{
+    if (!mixer) {
+        return;
+    }
+    ImGui::Dummy(ImVec2(0, 4 * g_scale));
+    if (!mix.render_open) {
+        ImGui::PushStyleColor(ImGuiCol_Text, kDangerText);
+        ImGui::TextWrapped("%s%s", T("无法打开播放设备：", "Could not open the playback device: "),
+                           mix.error.empty() ? T("未知错误", "unknown error") : mix.error.c_str());
+        ImGui::PopStyleColor();
+        const char* retry_label = T("重试打开播放设备", "Retry playback device");
+        if (ImGui::Button(retry_label, ImVec2(std::max(sc(160), button_width(retry_label)), 0))) {
+            mixer->retry_render("");
+        }
+    } else {
+        char sbuf[360];
+        snprintf(sbuf, sizeof(sbuf),
+                 T("收听中：%d 路  ·  抖动目标 %d ms  ·  缓冲 %d ms  ·  解码 %llu / PLC %llu / 迟到 %llu / 欠载 %llu",
+                   "Listening: %d stream(s)  ·  jitter target %d ms  ·  buffered %d ms  ·  decoded %llu / PLC %llu / late %llu / underruns %llu"),
+                 mix.active_streams, mix.target_jitter_ms, mix.buffered_ms,
+                 (unsigned long long)mix.decoded, (unsigned long long)mix.plc_frames,
+                 (unsigned long long)mix.late_drops, (unsigned long long)mix.underruns);
+        muted(sbuf);
+    }
+}
+
+// The publish card shared by the Cloud and Direct pages: Opus auto-switch, capture hint, status.
+static void draw_publish_card(const char* card_id, const char* title, const char* checkbox_label,
+                              bool* publish_flag, std::string* note, bool connected, bool publishing,
+                              bool publish_in_flight, uint32_t own_stream_id,
+                              const std::string& last_publish_error, const char* on_offline_text,
+                              const char* waiting_text, const char* idle_text, const char* hint_text,
+                              void (*apply_cb)())
+{
+    card_begin(card_id);
+    card_title(title);
+    if (checkbox(checkbox_label, publish_flag)) {
+        save_config();
+        if (*publish_flag) {
+            // The relay / Direct LAN only carry Opus. Switch capture to Opus (PCM v2) while it is still PCM.
+            if (g_set.codec != 1 || g_set.proto_version != 2) {
+                g_set.proto_version = 2;
+                g_set.codec = 1;
+                if (g_net) {
+                    g_net->set_protocol_version(2); // applies live on the next phone connection
+                }
+                save_config();
+                *note = T("已自动把采集编码切换为 Opus（PCM v2，固定 10 ms / 约 160 kbps 立体声）：停止并重新启动采集后生效。",
+                          "Switched the capture codec to Opus (PCM v2, fixed 10 ms / ~160 kbps stereo): takes effect after stopping and restarting capture.");
+            } else {
+                note->clear();
+            }
+        } else {
+            note->clear();
+        }
+        if (apply_cb) {
+            apply_cb();
+        }
+    }
+    {
+        char kind_line[220];
+        snprintf(kind_line, sizeof(kind_line),
+                 T("发布来源：发送页的现有采集（source_kind = \"%s\"，采集来源：%s）。",
+                   "Publish source: the existing Send page capture (source_kind = \"%s\", capture: %s)."),
+                 cloud_source_kind().c_str(),
+                 g_set.source_kind == 1 ? T("电脑输入 · 麦克风", AD_PC_LABEL " input · microphone")
+                                        : T("电脑输出 · 系统声音", AD_PC_LABEL " output · system"));
+        muted(kind_line);
+    }
+    muted(hint_text);
+    if (!note->empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+        ImGui::TextWrapped("%s", note->c_str());
+        ImGui::PopStyleColor();
+    }
+    if (*publish_flag) {
+        const bool capture_opus = is_running() && g_active.valid && g_active.codec == 1;
+        if (!connected) {
+            muted(on_offline_text);
+        } else if (publishing) {
+            char b[128];
+            snprintf(b, sizeof(b), T("正在发布：流 #%u", "Publishing as stream #%u"), own_stream_id);
+            muted(b);
+        } else if (publish_in_flight) {
+            muted(waiting_text);
+        } else if (!last_publish_error.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+            ImGui::TextWrapped("%s%s", T("发布被拒绝：", "Publish rejected: "), last_publish_error.c_str());
+            ImGui::PopStyleColor();
+        } else {
+            muted(idle_text);
+        }
+        if (!capture_opus) {
+            ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+            ImGui::TextWrapped("%s", T("采集当前没有以 Opus 运行：请到「发送」页确认编码为 Opus，并停止后重新启动采集。",
+                                       "Capture is not running with Opus right now: make sure the Send page codec is Opus, then stop and start capture again."));
+            ImGui::PopStyleColor();
+        }
+    }
+    card_end();
 }
 
 // ---------------------------------------------------------------- pages
@@ -2111,6 +2832,539 @@ static void page_receive()
     card_end();
 }
 
+static void page_cloud()
+{
+    page_header(T("云端", "Cloud"),
+                T("AudioDrop Relay：经中继服务器收听和发布房间音频（可选功能，可在设置中开关）。",
+                  "AudioDrop Relay: listen to and publish room audio through a relay server (optional; toggle it in Settings)."));
+
+    const bool busy = cloud_connection_busy(g_cloud_snap);
+    const auto st = g_cloud_snap.state;
+
+    // ---- invite + connection -------------------------------------------------
+    card_begin("##cloud_invite");
+    card_title(T("邀请码与服务器", "Invite and server"));
+    static char invite_buf[8192] = {};
+    ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+    ImGui::TextUnformatted(T("粘贴邀请码（AD1.…），然后点「导入」：",
+                             "Paste the invite code (AD1....), then press Import:"));
+    ImGui::PopStyleColor();
+    ImGui::InputTextMultiline("##cloud_invite_input", invite_buf, sizeof(invite_buf), ImVec2(-1, sc(70)));
+    const char* import_label = T("导入", "Import");
+    if (ImGui::Button(import_label, ImVec2(std::max(sc(96), button_width(import_label)), 0))) {
+        relay::invite_info inv;
+        std::string err;
+        if (relay::parse_invite(invite_buf, inv, &err)) {
+            const bool was_busy = busy;
+            g_cloud.invite = inv;
+            g_cloud.have_invite = true;
+            g_cloud.invite_error.clear();
+            g_set.cloud_host = inv.host;
+            g_set.cloud_port = inv.port;
+            g_set.cloud_ca_b64 = inv.ca_b64;
+            g_set.cloud_token = inv.token;
+            save_config();
+            // Credential hygiene: do not leave the token sitting in the paste box.
+            std::memset(invite_buf, 0, sizeof(invite_buf));
+            spdlog::info("cloud: invite imported host={}:{} room={} identity={} token={}", inv.host, inv.port,
+                         inv.payload.room, inv.payload.id, relay::mask_token(inv.token));
+            if (was_busy) {
+                cloud_connect(); // reconnect with the new server details
+            }
+        } else {
+            g_cloud.invite_error = err.empty() ? "invalid invite code" : err;
+        }
+    }
+    ImGui::SameLine();
+    {
+        const char* connect_label = T("连接", "Connect");
+        const char* disconnect_label = T("断开", "Disconnect");
+        if (busy) {
+            if (danger_button(disconnect_label, ImVec2(std::max(sc(110), button_width(disconnect_label)), 0))) {
+                cloud_disconnect();
+            }
+        } else {
+            ImGui::BeginDisabled(!g_cloud.have_invite);
+            if (primary_button(connect_label, ImVec2(std::max(sc(110), button_width(connect_label)), 0))) {
+                cloud_connect();
+            }
+            ImGui::EndDisabled();
+        }
+    }
+    if (!g_cloud.invite_error.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, kDangerText);
+        ImGui::TextWrapped("%s%s", T("邀请码无效：", "Invalid invite: "), g_cloud.invite_error.c_str());
+        ImGui::PopStyleColor();
+    }
+    if (g_cloud.have_invite) {
+        const auto& inv = g_cloud.invite;
+        ImGui::Dummy(ImVec2(0, 4 * g_scale));
+        ImGui::Text("%s: %s:%u", T("服务器", "Server"), inv.host.c_str(), (unsigned)inv.port);
+        ImGui::Text("%s: %s    %s: %s", T("房间", "Room"), inv.payload.room.c_str(),
+                    T("身份", "Identity"), inv.payload.id.c_str());
+        char grants[160] = {};
+        snprintf(grants, sizeof(grants), "%s%s%s", inv.payload.pub ? T("可发布", "can publish") : "",
+                 (inv.payload.pub && inv.payload.sub) ? " / " : "",
+                 inv.payload.sub ? T("可收听", "can listen") : "");
+        ImGui::Text("%s: %s", T("权限", "Grants"), grants[0] ? grants : T("无", "none"));
+        ImGui::Text("%s: %s", T("令牌有效期至", "Token expires"), cloud_format_time(inv.payload.exp).c_str());
+        if (inv.payload.exp > 0 && inv.payload.exp < (int64_t)std::time(nullptr)) {
+            ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+            ImGui::TextWrapped("%s", T("令牌已过期：请向管理员重新获取邀请码。",
+                                       "The token has expired: ask the server admin for a new invite code."));
+            ImGui::PopStyleColor();
+        }
+        muted(T("CA 证书 SHA-256 指纹（首次连接时可与服务器核对）：",
+                "CA certificate SHA-256 fingerprint (compare with the server on first connect):"));
+        ImGui::PushStyleColor(ImGuiCol_Text, kText);
+        ImGui::TextUnformatted(relay::format_hex_groups(relay::ca_fingerprint_hex(inv.ca_der), 8).c_str());
+        ImGui::PopStyleColor();
+        muted(T("只信任这个导入的 CA；服务器证书按邀请码里的主机名/IP 校验，不提供关闭校验的选项。",
+                "Only this imported CA is trusted; the server certificate is verified against the invite host/IP and there is no way to disable verification."));
+    } else {
+        muted(T("尚未导入邀请码。邀请码由服务器管理员用 audiodrop-server invite 生成。",
+                "No invite imported yet. The server admin generates invite codes with audiodrop-server invite."));
+    }
+    card_end();
+
+    // ---- connection status ---------------------------------------------------
+    card_begin("##cloud_status");
+    card_title(T("连接状态", "Connection status"));
+    {
+        const ImVec4 dot = st == relay::relay_client::state_t::connected
+                               ? kGreen
+                               : (st == relay::relay_client::state_t::disconnected ? kDim : kWarn);
+        ImGui::PushStyleColor(ImGuiCol_Text, dot);
+        ImGui::TextUnformatted("\u25CF");
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+        char sline[256];
+        if (st == relay::relay_client::state_t::reconnecting && g_cloud_snap.reconnect_in_ms > 0) {
+            snprintf(sline, sizeof(sline), T("状态：%s（%u ms 后重试）", "State: %s (retrying in %u ms)"),
+                     cloud_state_label(st), g_cloud_snap.reconnect_in_ms);
+        } else {
+            snprintf(sline, sizeof(sline), T("状态：%s", "State: %s"), cloud_state_label(st));
+        }
+        ImGui::TextUnformatted(sline);
+    }
+    if (!g_cloud_snap.last_error.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, kDangerText);
+        ImGui::TextWrapped("%s%s", T("最近错误：", "Last error: "), g_cloud_snap.last_error.c_str());
+        ImGui::PopStyleColor();
+    }
+    if (busy) {
+        draw_link_stats(g_cloud_snap);
+        muted(T("云端音频只在本页收听：混音线程每 10 ms 输出一帧，写入独立创建的默认播放设备；与局域网收发互不影响。",
+                "Cloud audio is played through this page's own renderer: the mixer writes one 10 ms frame into a separately created default playback device; LAN capture/receive is untouched."));
+    } else {
+        muted(T("未连接到中继。导入邀请码后点「连接」。", "Not connected to a relay. Import an invite and press Connect."));
+    }
+    card_end();
+
+    // ---- room streams + listen mode -----------------------------------------
+    card_begin("##cloud_streams");
+    card_title(T("房间音源与收听方式", "Room streams and listening mode"));
+    const char* mode_items[] = {
+        T("只听一路（单选）", "Single stream"),
+        T("混合全部", "Mix all"),
+        T("只听服务器音源", "Server source only"),
+    };
+    int mode_idx = std::clamp(g_set.cloud_listen_mode, 0, 2);
+    muted(T("收听方式", "Listen mode"));
+    ImGui::SetNextItemWidth(combo_width(mode_items, 3, 320));
+    if (ImGui::Combo("##cloud_mode", &mode_idx, mode_items, 3)) {
+        g_set.cloud_listen_mode = mode_idx;
+        save_config();
+        cloud_apply_mixer_selection();
+    }
+    muted(T("默认只选一路主收听源；「混合全部」由你显式开启。始终不订阅本机自己发布的流，避免回声。",
+            "The default is one primary source; Mix all is an explicit choice. Your own published stream is never subscribed (avoids echo)."));
+    ImGui::Dummy(ImVec2(0, 4 * g_scale));
+
+    std::vector<relay_mixer::stream_desc> descs = to_mixer_descs(g_cloud_snap.streams);
+    const std::vector<uint32_t> active =
+        relay_mixer::compute_active(descs, (relay_mixer::listen_mode)mode_idx,
+                                    (uint32_t)std::max(0, g_set.cloud_single_stream), g_cloud_snap.own_stream_id);
+    if (g_cloud_snap.streams.empty()) {
+        muted(busy ? T("房间里还没有已发布的流。", "No streams are published in the room yet.")
+                   : T("连接后这里会列出房间里的流。", "Room streams appear here once connected."));
+    } else {
+        for (const auto& s : g_cloud_snap.streams) {
+            ImGui::PushID((int)s.stream_id);
+            const bool own = s.stream_id == g_cloud_snap.own_stream_id;
+            bool checked =
+                !own && std::find(active.begin(), active.end(), s.stream_id) != active.end();
+            if (mode_idx == 0 && !own) {
+                if (checkbox("##sub", &checked)) {
+                    g_set.cloud_single_stream = checked ? (int)s.stream_id : 0;
+                    save_config();
+                    cloud_apply_mixer_selection();
+                }
+            } else {
+                ImGui::BeginDisabled(true);
+                bool tmp = checked;
+                checkbox("##sub", &tmp);
+                ImGui::EndDisabled();
+            }
+            ImGui::SameLine();
+            const char* label = s.label.empty() ? s.identity.c_str() : s.label.c_str();
+            char line[320];
+            snprintf(line, sizeof(line), "#%u  %s  ·  %s%s", s.stream_id, label,
+                     s.source_kind.empty() ? T("未知音源", "unknown source") : s.source_kind.c_str(),
+                     own ? T("  ·  本机发布", "  ·  this PC") : "");
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(line);
+            if (!s.identity.empty() && s.identity != label) {
+                ImGui::SameLine();
+                ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+                ImGui::Text("· %s", s.identity.c_str());
+                ImGui::PopStyleColor();
+            }
+            ImGui::PopID();
+        }
+    }
+    if (g_mixer && g_cloud.connect_wanted) {
+        draw_mixer_status(g_cloud_mix, g_mixer.get());
+    }
+    card_end();
+
+    // ---- publish local capture ------------------------------------------------
+    draw_publish_card(
+        "##cloud_publish", T("发布本机采集到云端", "Publish local capture to the cloud"),
+        T("发布本机采集到云端", "Publish local capture to the cloud"), &g_set.cloud_publish,
+        &g_cloud.publish_note, busy, g_cloud_snap.publishing, g_cloud_snap.publish_in_flight,
+        g_cloud_snap.own_stream_id, g_cloud_snap.last_publish_error,
+        T("已开启：连接中继后开始发布。", "On: publishing starts once the relay is connected."),
+        T("已发送发布请求，等待中继确认…", "Publish request sent, waiting for the relay..."),
+        T("尚未发布（等待中继或权限不足）。", "Not publishing yet (waiting for relay / grant)."),
+        T("开启云端发布不会自行启动采集：请用「状态」页的启动/停止控制现有采集；采集未运行或编码仍是 PCM 时没有 Opus 帧可发。",
+          "Turning cloud publish on does not start capture by itself: use Start/Stop on the Status page. While capture is stopped or still encodes PCM there are no Opus frames to send."),
+        cloud_apply_publish);
+}
+
+// ---------------------------------------------------------------- direct page (ADP/1)
+static const char* direct_state_label(direct::direct_peer::state_t s)
+{
+    switch (s) {
+    case direct::direct_peer::state_t::idle: return T("空闲", "Idle");
+    case direct::direct_peer::state_t::listening: return T("监听中，等待对端连接", "Listening for a guest");
+    case direct::direct_peer::state_t::connecting: return T("连接中…", "Connecting...");
+    case direct::direct_peer::state_t::authenticating: return T("认证中…", "Authenticating...");
+    case direct::direct_peer::state_t::connected: return T("已连接", "Connected");
+    case direct::direct_peer::state_t::failed: return T("失败", "Failed");
+    }
+    return T("空闲", "Idle");
+}
+
+static ImVec4 direct_state_dot(direct::direct_peer::state_t s)
+{
+    switch (s) {
+    case direct::direct_peer::state_t::connected:
+    case direct::direct_peer::state_t::listening:
+        return kGreen;
+    case direct::direct_peer::state_t::connecting:
+    case direct::direct_peer::state_t::authenticating:
+        return kWarn;
+    case direct::direct_peer::state_t::failed:
+        return kDangerText;
+    default:
+        return kDim;
+    }
+}
+
+static void page_direct()
+{
+    using dp = direct::direct_peer;
+    page_header(T("直连", "Direct"),
+                T("局域网直连（ADP/1）：两台设备在同一网络内通过 TCP 直接互联，收听和发布音频，无需中继服务器。"
+                  "一方开主机，另一方输入地址、端口和 6 位配对码加入。",
+                  "Direct LAN (ADP/1): two devices on the same network link directly over TCP to listen and "
+                  "publish audio without a relay server. One side hosts; the other joins with its address, "
+                  "port and 6-digit pairing code."));
+
+    const auto& snap = g_direct_snap;
+    const auto st = snap.state;
+    const auto mode = snap.mode;
+    const bool host_active = mode == dp::mode_t::host &&
+                             (st == dp::state_t::listening || st == dp::state_t::authenticating ||
+                              st == dp::state_t::connected);
+    const bool guest_active = mode == dp::mode_t::guest &&
+                              (st == dp::state_t::connecting || st == dp::state_t::authenticating ||
+                               st == dp::state_t::connected);
+    const bool connected = st == dp::state_t::connected && (host_active || guest_active);
+
+    // ---- host card ------------------------------------------------------------------------
+    card_begin("##direct_host");
+    card_title(T("主机（本机监听，等待对端加入）", "Host (listen on this device)"));
+    {
+        ImGui::AlignTextToFramePadding();
+        muted(T("监听端口", "Listen port"));
+        ImGui::SameLine(0, sc(10));
+        ImGui::SetNextItemWidth(sc(120));
+        ImGui::BeginDisabled(host_active);
+        if (ImGui::InputInt("##direct_port", &g_set.direct_port, 0, 0)) {
+            g_set.direct_port = std::clamp(g_set.direct_port, 1, 65535);
+            save_config();
+        }
+        ImGui::EndDisabled();
+        muted(T("监听所有网卡（0.0.0.0），默认端口 42740；对端需填写相同的端口。",
+                "Listens on all adapters (0.0.0.0), default port 42740; the guest enters the same port."));
+        ImGui::Dummy(ImVec2(0, 4 * g_scale));
+
+        if (host_active && !g_direct_ui.pairing_code.empty()) {
+            // The code of the running host session stays visible even if the port field is edited.
+            ImGui::AlignTextToFramePadding();
+            muted(T("配对码（在另一台设备上输入）：", "Pairing code (enter it on the other device):"));
+            ImGui::PushFont(g_font_h1);
+            ImGui::TextUnformatted(g_direct_ui.pairing_code.c_str());
+            ImGui::PopFont();
+            ImGui::SameLine(0, sc(12));
+            if (ImGui::Button(T("复制配对码", "Copy code"), sz(110, 32))) {
+                ImGui::SetClipboardText(g_direct_ui.pairing_code.c_str());
+            }
+            muted(T("每次开始监听都会生成新的 6 位配对码。", "A fresh 6-digit code is generated every time hosting starts."));
+            ImGui::Dummy(ImVec2(0, 4 * g_scale));
+
+            // Local IPv4 addresses (including link-local 169.254.x.x for a direct Ethernet cable),
+            // refreshed at most every 2 s so GetAdaptersAddresses does not run every frame.
+            const double now_t = ImGui::GetTime();
+            if (g_direct_ui.local_addrs.empty() || now_t >= g_direct_ui.addrs_refresh_at) {
+                g_direct_ui.local_addrs = network_manager::get_address_list(true);
+                g_direct_ui.addrs_refresh_at = now_t + 2.0;
+            }
+            muted(T("本机 IPv4 地址（含 169.254.x.x 直连网线地址）：",
+                    "This device's IPv4 addresses (including 169.254.x.x direct-cable addresses):"));
+            int shown = 0;
+            for (const auto& a : g_direct_ui.local_addrs) {
+                if (a.empty() || a.rfind("127.", 0) == 0 || a == "0.0.0.0") {
+                    continue;
+                }
+                ImGui::PushID(a.c_str());
+                ImGui::AlignTextToFramePadding();
+                ImGui::Text("%s:%u", a.c_str(), static_cast<unsigned>(g_direct_ui.listen_port));
+                ImGui::SameLine(0, sc(10));
+                if (ImGui::Button(T("复制##addr", "Copy##addr"), sz(72, 30))) {
+                    const std::string s = a + ":" + std::to_string(static_cast<unsigned>(g_direct_ui.listen_port));
+                    ImGui::SetClipboardText(s.c_str());
+                }
+                ImGui::PopID();
+                ++shown;
+            }
+            if (shown == 0) {
+                ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+                ImGui::TextWrapped("%s", T("未找到可用的局域网 IPv4 地址：请检查网线或 Wi-Fi 连接。",
+                                          "No local IPv4 address found: check the Ethernet cable or Wi-Fi connection."));
+                ImGui::PopStyleColor();
+            }
+            muted(T("在另一台设备上填上面任意一个地址 + 端口 + 配对码即可加入。",
+                    "On the other device, enter one of these addresses + the port + the pairing code to join."));
+            ImGui::Dummy(ImVec2(0, 4 * g_scale));
+        }
+
+        const char* start_label = T("开始监听", "Start hosting");
+        const char* stop_label = T("停止监听", "Stop hosting");
+        if (host_active) {
+            if (danger_button(stop_label, ImVec2(std::max(sc(120), button_width(stop_label)), 0))) {
+                direct_disconnect();
+            }
+        } else {
+            ImGui::BeginDisabled(guest_active);
+            if (primary_button(start_label, ImVec2(std::max(sc(120), button_width(start_label)), 0))) {
+                direct_start_host();
+            }
+            ImGui::EndDisabled();
+            if (guest_active) {
+                muted(T("当前正在作为访客连接；请先断开连接，再开始监听。",
+                        "You are connected as a guest; disconnect before hosting."));
+            }
+        }
+        if (host_active) {
+            if (st == dp::state_t::connected) {
+                char b[256];
+                snprintf(b, sizeof(b), T("对端已加入：%s", "Guest joined: %s"),
+                         snap.peer_device.empty() ? T("未知设备", "unknown device") : snap.peer_device.c_str());
+                ImGui::PushStyleColor(ImGuiCol_Text, kGreen);
+                ImGui::TextWrapped("%s", b);
+                ImGui::PopStyleColor();
+            } else if (st == dp::state_t::authenticating) {
+                ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+                ImGui::TextWrapped("%s", T("有设备已连接，等待配对码校验…", "A device is connected, waiting for the pairing code..."));
+                ImGui::PopStyleColor();
+            } else {
+                ImGui::PushStyleColor(ImGuiCol_Text, kGreen);
+                ImGui::TextWrapped("%s", T("监听中，等待另一台设备加入…", "Listening, waiting for the other device to join..."));
+                ImGui::PopStyleColor();
+            }
+        }
+    }
+    card_end();
+
+    // ---- join card ------------------------------------------------------------------------
+    card_begin("##direct_join");
+    card_title(T("连接主机（作为访客加入）", "Join a host (connect as guest)"));
+    static char host_buf[256] = {};
+    static char code_buf[16] = {};
+    static bool join_bufs_ready = false;
+    if (!join_bufs_ready) {
+        std::snprintf(host_buf, sizeof(host_buf), "%s", g_set.direct_host.c_str());
+        std::snprintf(code_buf, sizeof(code_buf), "%s", g_set.direct_code.c_str());
+        join_bufs_ready = true;
+    }
+    {
+        ImGui::AlignTextToFramePadding();
+        muted(T("主机地址", "Host address"));
+        ImGui::SameLine(0, sc(10));
+        ImGui::SetNextItemWidth(sc(210));
+        ImGui::BeginDisabled(guest_active);
+        if (ImGui::InputTextWithHint("##direct_host_addr", T("例如 192.168.1.20", "e.g. 192.168.1.20"), host_buf,
+                                     sizeof(host_buf))) {
+            g_set.direct_host = host_buf;
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            save_config();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine(0, sc(14));
+        ImGui::AlignTextToFramePadding();
+        muted(T("端口", "Port"));
+        ImGui::SameLine(0, sc(8));
+        ImGui::SetNextItemWidth(sc(110));
+        ImGui::BeginDisabled(guest_active);
+        if (ImGui::InputInt("##direct_peer_port", &g_set.direct_peer_port, 0, 0)) {
+            g_set.direct_peer_port = std::clamp(g_set.direct_peer_port, 1, 65535);
+            save_config();
+        }
+        ImGui::EndDisabled();
+        ImGui::Dummy(ImVec2(0, 4 * g_scale));
+        ImGui::AlignTextToFramePadding();
+        muted(T("6 位配对码", "6-digit code"));
+        ImGui::SameLine(0, sc(10));
+        ImGui::SetNextItemWidth(sc(120));
+        ImGui::BeginDisabled(guest_active);
+        if (ImGui::InputTextWithHint("##direct_join_code", "000000", code_buf, sizeof(code_buf),
+                                     ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_CharsNoBlank)) {
+            if (std::strlen(code_buf) > 6) {
+                code_buf[6] = '\0';
+            }
+            g_set.direct_code = code_buf;
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            save_config();
+        }
+        ImGui::EndDisabled();
+        muted(T("配对码显示在主机页面上，每次开始监听都会重新生成。",
+                "The pairing code is shown on the host's Direct page and changes every time hosting starts."));
+        ImGui::Dummy(ImVec2(0, 6 * g_scale));
+
+        const char* join_label = T("连接", "Connect");
+        const char* drop_label = T("断开", "Disconnect");
+        if (guest_active) {
+            if (danger_button(drop_label, ImVec2(std::max(sc(110), button_width(drop_label)), 0))) {
+                direct_disconnect();
+            }
+        } else {
+            ImGui::BeginDisabled(host_active);
+            if (primary_button(join_label, ImVec2(std::max(sc(110), button_width(join_label)), 0))) {
+                direct_join();
+                // direct_join() trims the settings: reflect the normalized values in the fields.
+                std::snprintf(host_buf, sizeof(host_buf), "%s", g_set.direct_host.c_str());
+                std::snprintf(code_buf, sizeof(code_buf), "%s", g_set.direct_code.c_str());
+            }
+            ImGui::EndDisabled();
+            if (host_active) {
+                muted(T("当前正在监听；请先停止监听，再连接其他主机。",
+                        "You are hosting; stop hosting before joining another host."));
+            }
+        }
+        if (guest_active) {
+            char b[256];
+            if (st == dp::state_t::connected) {
+                snprintf(b, sizeof(b), T("已连接到 %s:%u", "Connected to %s:%u"), g_direct_ui.join_host.c_str(),
+                         static_cast<unsigned>(g_direct_ui.join_port));
+            } else if (st == dp::state_t::authenticating) {
+                snprintf(b, sizeof(b), T("正在认证 %s:%u …", "Authenticating with %s:%u..."),
+                         g_direct_ui.join_host.c_str(), static_cast<unsigned>(g_direct_ui.join_port));
+            } else {
+                snprintf(b, sizeof(b), T("正在连接 %s:%u …", "Connecting to %s:%u..."), g_direct_ui.join_host.c_str(),
+                         static_cast<unsigned>(g_direct_ui.join_port));
+            }
+            muted(b);
+        }
+    }
+    card_end();
+
+    // ---- status card ----------------------------------------------------------------------
+    card_begin("##direct_status");
+    card_title(T("连接状态", "Connection status"));
+    {
+        const ImVec4 dot = direct_state_dot(st);
+        ImGui::PushStyleColor(ImGuiCol_Text, dot);
+        ImGui::TextUnformatted("\u25CF");
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+        char sline[256];
+        if (host_active) {
+            snprintf(sline, sizeof(sline), T("状态：%s（主机，端口 %u）", "State: %s (host, port %u)"),
+                     direct_state_label(st),
+                     static_cast<unsigned>(snap.listen_port ? snap.listen_port : g_direct_ui.listen_port));
+        } else if (guest_active) {
+            snprintf(sline, sizeof(sline), T("状态：%s（访客）", "State: %s (guest)"), direct_state_label(st));
+        } else {
+            snprintf(sline, sizeof(sline), T("状态：%s", "State: %s"), direct_state_label(st));
+        }
+        ImGui::TextUnformatted(sline);
+    }
+    if (!snap.last_error.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, kDangerText);
+        ImGui::TextWrapped("%s%s", T("最近错误：", "Last error: "), snap.last_error.c_str());
+        ImGui::PopStyleColor();
+    }
+    if (host_active || guest_active) {
+        ImGui::Text(T("对端设备：%s", "Peer device: %s"),
+                    snap.peer_device.empty() ? "-" : snap.peer_device.c_str());
+        draw_link_stats(snap);
+
+        if (snap.streams.empty()) {
+            muted(T("尚未收到对端的音频流。", "No audio stream received from the peer yet."));
+        } else {
+            for (const auto& s : snap.streams) {
+                char line[360];
+                snprintf(line, sizeof(line),
+                         T("#%u  %s  ·  %s  ·  %u 声道 / %u ms / %u bps",
+                           "#%u  %s  ·  %s  ·  %u ch / %u ms / %u bps"),
+                         s.stream_id, s.label.empty() ? T("未命名流", "unnamed stream") : s.label.c_str(),
+                         s.source_kind.empty() ? T("未知音源", "unknown source") : s.source_kind.c_str(), s.channels,
+                         s.frame_ms, s.bitrate_bps);
+                ImGui::TextUnformatted(line);
+            }
+        }
+        if (g_direct_mixer && g_direct_ui.want_active) {
+            draw_mixer_status(g_direct_mix, g_direct_mixer.get());
+        }
+    } else {
+        muted(T("未连接。作为主机开始监听，或作为访客输入主机地址、端口和配对码后点「连接」。",
+                "Not connected. Start hosting, or enter the host's address, port and pairing code and press Connect."));
+    }
+    ImGui::Dummy(ImVec2(0, 2 * g_scale));
+    muted(T("直连为局域网内的明文传输（无加密）：配对码只用于限制加入，不能防止同一网络内的窃听；请勿在不信任的网络中使用。",
+            "Direct LAN is plaintext on the local network (no encryption): the pairing code only gates joining "
+            "and does not stop eavesdropping on the same network. Do not use it on an untrusted network."));
+    card_end();
+
+    // ---- publish card ---------------------------------------------------------------------
+    draw_publish_card(
+        "##direct_publish", T("发布本机采集（给对端收听）", "Publish local capture (for the peer to listen)"),
+        T("发布本机采集（给对端收听）", "Publish local capture to the peer"), &g_set.direct_publish,
+        &g_direct_ui.publish_note, connected, snap.publishing, snap.publish_in_flight, snap.own_stream_id,
+        snap.last_publish_error,
+        T("已开启：与对端连接后开始发布。", "On: publishing starts once a peer is connected."),
+        T("已发送发布请求，等待对端确认…", "Publish request sent, waiting for the peer..."),
+        T("尚未发布（等待对端连接）。", "Not publishing yet (waiting for the peer)."),
+        T("开启直连发布不会自行启动采集：请用「状态」页的启动/停止控制现有采集；采集未运行或编码仍是 PCM 时没有 Opus 帧可发。",
+          "Turning direct publish on does not start capture by itself: use Start/Stop on the Status page. While capture is stopped or still encodes PCM there are no Opus frames to send."),
+        direct_apply_publish);
+}
+
 static void page_settings()
 {
     page_header(T("设置", "Settings"), T("日志、启动行为和诊断信息。",
@@ -2204,6 +3458,24 @@ static void page_settings()
     }
     card_end();
 
+    card_begin("##cloud_master");
+    card_title(T("云端中继（AudioDrop Relay）", "Cloud relay (AudioDrop Relay)"));
+    if (checkbox(T("启用云端中继", "Enable cloud relay"), &g_set.cloud_relay_enabled)) {
+        save_config();
+        if (g_set.cloud_relay_enabled) {
+            cloud_ensure();
+        } else {
+            cloud_shutdown_all();
+            if (g_set.page == 6) {
+                g_set.page = 0;
+            }
+        }
+    }
+    muted(T("开启后侧栏出现「云端」页：粘贴服务器邀请码，经 TLS 中继收听和发布房间音频。关闭时不创建中继客户端、不发起连接、不显示云端页；局域网功能保持不变。",
+            "When on, a Cloud page appears in the sidebar: paste the server's invite code to listen to and publish room audio through the TLS relay. When off, no relay client is created, nothing connects and the Cloud page stays hidden; LAN behaviour is unchanged."));
+    ImGui::Dummy(ImVec2(0, 8 * g_scale));
+    card_end();
+
     card_begin("##about");
     card_title(T("关于", "About"));
     ImGui::Text("AudioDrop %s", kAppVersion);
@@ -2226,6 +3498,10 @@ static void page_settings()
 // ---------------------------------------------------------------- frame
 static void draw_ui()
 {
+    // Page 5 is Direct (always present); page 6 is Cloud and only exists while its master toggle is on.
+    if (g_set.page < 0 || g_set.page > 6 || (g_set.page == 6 && !g_set.cloud_relay_enabled)) {
+        g_set.page = 0;
+    }
     ImGuiIO& io = ImGui::GetIO();
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(io.DisplaySize);
@@ -2260,8 +3536,10 @@ static void draw_ui()
     // Source and Link stay separate pages — they configure different things, and merging them hid
     // where the bind address lived.
     const char* nav[] = { T("状态", "Status"), T("发送", "Send"), T("链路", "Link"),
-                          T("接收", "Receive"), T("设置", "Settings") };
-    for (int i = 0; i < 5; i++) {
+                          T("接收", "Receive"), T("设置", "Settings"), T("直连", "Direct"),
+                          T("云端", "Cloud") };
+    const int nav_count = g_set.cloud_relay_enabled ? 7 : 6;
+    for (int i = 0; i < nav_count; i++) {
         if (nav_item(nav[i], g_set.page == i)) {
             g_set.page = i;
         }
@@ -2299,7 +3577,16 @@ static void draw_ui()
     case 1: page_send(); break;
     case 2: page_link(); break;
     case 3: page_receive(); break;
-    default: page_settings(); break;
+    case 4: page_settings(); break;
+    case 5: page_direct(); break;
+    case 6:
+        if (g_set.cloud_relay_enabled) {
+            page_cloud();
+        } else {
+            page_status();
+        }
+        break;
+    default: page_status(); break;
     }
 
     ImGui::EndChild();
@@ -2491,7 +3778,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
             for (int i = 1; i + 1 < argc; ++i) {
                 if (std::wcscmp(argv[i], L"--page") == 0) {
-                    g_set.page = std::clamp(_wtoi(argv[i + 1]), 0, 4);
+                    g_set.page = std::clamp(_wtoi(argv[i + 1]), 0, 6);
                 }
             }
             LocalFree(argv);
@@ -2564,6 +3851,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     ImGui_ImplDX11_Init(g_device, g_context);
 
     load_endpoints();
+    cloud_ensure();
 
     if (g_set.auto_start) {
         server_start();
@@ -2590,6 +3878,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         // not always report DXGI_STATUS_OCCLUDED for it — without this the loop keeps rendering and
         // burning ~40 % of a core while the app looks idle. The tray menu is a native popup handled
         // by the message pump above, so skipping frames here does not affect it.
+        // Link polling stays outside the visibility check: Cloud/Direct sessions keep discovering
+        // streams (and following publish-source changes) while the window is hidden.
+        poll_links();
         if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
             Sleep(50);
             continue;
@@ -2616,6 +3907,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         }
     }
 
+    direct_shutdown_all();
+    cloud_shutdown_all();
     if (is_running()) {
         server_stop();
     }
@@ -2675,7 +3968,7 @@ static int run_app_mac(int argc, char** argv)
     // flag wins over the saved page, matching the Windows entry point).
     for (int i = 1; i + 1 < argc; i++) {
         if (std::strcmp(argv[i], "--page") == 0) {
-            g_set.page = std::clamp(std::atoi(argv[i + 1]), 0, 4);
+            g_set.page = std::clamp(std::atoi(argv[i + 1]), 0, 6);
         }
     }
     // Keep the macOS "keep running after closing the window" default aligned with the setting.
@@ -2685,6 +3978,8 @@ static int run_app_mac(int argc, char** argv)
     // Cmd+Q / Dock Quit / logout end the process inside AppKit's terminate path, so give the shell
     // the same stop-server + save-config step the window-close exit runs below.
     platform_mac::set_termination_handler([] {
+        direct_shutdown_all();
+        cloud_shutdown_all();
         if (is_running()) {
             server_stop();
         }
@@ -2730,6 +4025,7 @@ static int run_app_mac(int argc, char** argv)
     }
 
     load_endpoints();
+    cloud_ensure();
 
     if (g_set.auto_start) {
         server_start();
@@ -2746,7 +4042,8 @@ static int run_app_mac(int argc, char** argv)
             break;
         }
         // A hidden / minimised / fully occluded window has nothing to draw: sleep like the Windows
-        // loop does instead of spinning a core.
+        // loop does instead of spinning a core. Link polling runs regardless (see poll_links()).
+        poll_links();
         if (hidden) {
             platform_mac::idle_wait(50);
             continue;
@@ -2762,6 +4059,8 @@ static int run_app_mac(int argc, char** argv)
         platform_mac::end_frame();
     }
 
+    direct_shutdown_all();
+    cloud_shutdown_all();
     if (is_running()) {
         server_stop();
     }

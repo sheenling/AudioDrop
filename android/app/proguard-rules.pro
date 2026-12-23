@@ -27,6 +27,7 @@
 -keep class io.github.mkckr0.audio_share_app.inject.** { *; }
 
 -keep class io.github.mkckr0.audio_share_app.pb.** { *; }
+-keep class io.github.mkckr0.audio_share_app.relay.pb.** { *; }
 
 # kadb resolves its pairing transport, SPAKE2 and hidden Conscrypt bridge reflectively by name.
 -keep class com.flyfishxu.kadb.** { *; }

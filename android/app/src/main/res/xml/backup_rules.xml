@@ -3,7 +3,11 @@
    Auto Backup. The only thing worth carrying to a new phone is the settings; the ADB identity must
    never leave the device — filesDir/adb holds the private key adbd trusts, and a restored copy on
    another device is both useless (adbd has a different key there) and a leak.
+   The Cloud relay invite/token (relay_config) and the Direct LAN host/pairing code (direct_config)
+   are credentials too: they stay on the device and are re-entered/re-imported after a restore.
 -->
 <full-backup-content>
     <exclude domain="file" path="adb" />
+    <exclude domain="file" path="datastore/relay_config.preferences_pb" />
+    <exclude domain="file" path="datastore/direct_config.preferences_pb" />
 </full-backup-content>

@@ -10,7 +10,7 @@
 #   1. Ensures vcpkg is available ($VCPKG_ROOT, .toolchain/vcpkg, ~/vcpkg, or clones it to ~/vcpkg).
 #   2. Installs the manifest dependencies for the host triplet (arm64-osx / x64-osx), built for
 #      macOS 12.0 so the app keeps its LSMinimumSystemVersion promise.
-#   3. Configures + builds the CMake project (app bundle + pcm_v2_test), runs the unit tests.
+#   3. Configures + builds the CMake project (app bundle + pcm_v2_test + relay tests), runs the unit tests.
 #   4. Ad-hoc signs the bundle, then packages a DMG (AudioDrop.app + Applications symlink).
 #
 # VMware / network shared folders (no symlink support, clang may misread sources): the source
@@ -116,7 +116,7 @@ echo ">> vcpkg: $VCPKG_ROOT"
 # is never disturbed. MACOSX_DEPLOYMENT_TARGET=12.0 makes vcpkg compile the static libraries
 # with -mmacosx-version-min=12.0 instead of the build machine's OS version.
 echo ">> installing manifest dependencies for $TRIPLET, deployment target $DEPLOYMENT_TARGET"
-echo "   (first run compiles protobuf/abseil/opus/soxr/imgui; takes a while)"
+echo "   (first run compiles protobuf/abseil/opus/soxr/imgui/openssl; takes a while)"
 # --vcpkg-root matches the root CMake toolchain passes later, so the CMake configure step sees
 # the same package ABI hashes and does not rebuild everything a second time.
 "$VCPKG_ROOT/vcpkg" install \
@@ -172,16 +172,18 @@ JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 echo ">> building ($JOBS jobs)"
 "$CMAKE_BIN" --build "$BUILD_DIR" --config Release --parallel "$JOBS"
 
-TEST_BIN="$BUILD_DIR/pcm_v2_test"
-if [[ ! -x "$TEST_BIN" && -x "$BUILD_DIR/Release/pcm_v2_test" ]]; then
-  TEST_BIN="$BUILD_DIR/Release/pcm_v2_test"
-fi
-if [[ ! -x "$TEST_BIN" ]]; then
-  echo "pcm_v2_test binary not found under $BUILD_DIR; refusing to package untested code." >&2
-  exit 1
-fi
-echo ">> running unit tests ($TEST_BIN)"
-"$TEST_BIN"
+for t in pcm_v2_test relay_frame_test relay_loopback_test direct_loopback_test; do
+  TEST_BIN="$BUILD_DIR/$t"
+  if [[ ! -x "$TEST_BIN" && -x "$BUILD_DIR/Release/$t" ]]; then
+    TEST_BIN="$BUILD_DIR/Release/$t"
+  fi
+  if [[ ! -x "$TEST_BIN" ]]; then
+    echo "$t binary not found under $BUILD_DIR; refusing to package untested code." >&2
+    exit 1
+  fi
+  echo ">> running unit tests ($TEST_BIN)"
+  "$TEST_BIN"
+done
 
 APP="$BUILD_DIR/AudioDrop.app"
 if [[ ! -d "$APP" ]]; then

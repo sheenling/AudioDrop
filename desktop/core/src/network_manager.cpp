@@ -75,7 +75,7 @@ network_manager::network_manager(std::shared_ptr<audio_manager>& audio_manager)
 {
 }
 
-std::vector<std::string> network_manager::get_address_list()
+std::vector<std::string> network_manager::get_address_list(bool include_link_local)
 {
     std::vector<std::string> address_list;
 
@@ -88,6 +88,7 @@ std::vector<std::string> network_manager::get_address_list()
     auto pAddresses = (PIP_ADAPTER_ADDRESSES)malloc(size);
 
     std::vector<std::string> routed;
+    std::vector<std::string> link_local;
 
     // The adapter Windows itself routes internet traffic through is the only one a phone on the
     // same network can reach; host-only virtual adapters (VMware, Hyper-V, VirtualBox) have lower
@@ -119,8 +120,14 @@ std::vector<std::string> network_manager::get_address_list()
                 if (!inet_ntop(AF_INET, &sockaddr->sin_addr, buf, sizeof(buf))) {
                     continue;
                 }
-                // 169.254/16 is an APIPA address: DHCP never answered, nothing else can reach it.
+                // 169.254/16 is an APIPA address: DHCP never answered, nothing on a routed LAN can
+                // reach it. It is still the address of a direct PC-to-PC Ethernet cable, so callers
+                // that ask for it (Direct LAN) get it after all routed addresses.
                 if (std::string(buf).rfind("169.254.", 0) == 0) {
+                    if (include_link_local &&
+                        std::find(link_local.begin(), link_local.end(), buf) == link_local.end()) {
+                        link_local.emplace_back(buf);
+                    }
                     continue;
                 }
                 if (is_best) {
@@ -135,6 +142,7 @@ std::vector<std::string> network_manager::get_address_list()
     free(pAddresses);
 
     address_list.insert(address_list.begin(), routed.begin(), routed.end());
+    address_list.insert(address_list.end(), link_local.begin(), link_local.end());
 #endif
 
 #if defined(linux) || defined(__APPLE__)
@@ -143,6 +151,7 @@ std::vector<std::string> network_manager::get_address_list()
         return address_list;
     }
 
+    std::vector<std::string> link_local;
     for (auto ifa = ifaddrs; ifa; ifa = ifa->ifa_next) {
         if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) {
             continue;
@@ -152,18 +161,22 @@ std::vector<std::string> network_manager::get_address_list()
         if ((ifa->ifa_flags & IFF_UP) == 0 || (ifa->ifa_flags & IFF_RUNNING) == 0) {
             continue;
         }
-        // Loopback, point-to-point tunnels (utun/PPP) and link-local 169.254/16 are not reachable
-        // from a phone on the LAN; on macOS several virtual interfaces carry 169.254 addresses.
+        // Loopback and point-to-point tunnels (utun/PPP) are not reachable from another device.
         if (ifa->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)) {
             continue;
         }
         const auto* sockaddr = reinterpret_cast<const sockaddr_in*>(ifa->ifa_addr);
         const uint32_t host = ntohl(sockaddr->sin_addr.s_addr);
-        if ((host & 0xffff0000u) == 0xa9fe0000u) {
-            continue;
-        }
         char buf[INET_ADDRSTRLEN] = {};
         if (!inet_ntop(AF_INET, &sockaddr->sin_addr, buf, sizeof(buf))) {
+            continue;
+        }
+        // Link-local 169.254/16 is not reachable from a phone on the LAN; on macOS several virtual
+        // interfaces carry 169.254 addresses. Only Direct LAN asks for them (PC-to-PC cable).
+        if ((host & 0xffff0000u) == 0xa9fe0000u) {
+            if (include_link_local && std::find(link_local.begin(), link_local.end(), buf) == link_local.end()) {
+                link_local.emplace_back(buf);
+            }
             continue;
         }
         if (std::find(address_list.begin(), address_list.end(), buf) == address_list.end()) {
@@ -172,6 +185,7 @@ std::vector<std::string> network_manager::get_address_list()
     }
 
     freeifaddrs(ifaddrs);
+    address_list.insert(address_list.end(), link_local.begin(), link_local.end());
 #endif
 
     return address_list;
@@ -1481,9 +1495,17 @@ asio::awaitable<void> network_manager::accept_uplink_udp_loop()
                 // the same socket, so a genuine retry always matches; a stray 4-byte PCM block
                 // (a short read is valid audio) must not re-point a different lane's endpoint.
                 if (up->udp_peer.port() == 0 || up->udp_peer == from) {
+                    const bool first = up->udp_peer.port() == 0;
                     up->udp_peer = from;
                     up->last_tick = std::chrono::steady_clock::now();
-                    spdlog::info("{} registered id:{} udp://{}", __func__, id, from);
+                    // The phone repeats this registration every 2 s by design (NAT rebind healing):
+                    // log the first one at info and the repeats at trace, or a live uplink lane
+                    // writes ~1,800 info lines per hour into audiodrop.log.
+                    if (first) {
+                        spdlog::info("{} registered id:{} udp://{}", __func__, id, from);
+                    } else {
+                        spdlog::trace("{} re-registered id:{} udp://{}", __func__, id, from);
+                    }
                 } else {
                     // The phone re-sends this registration every 2 s from its current socket so a
                     // NAT rebind or Wi-Fi path change heals. Accept the new endpoint once the old
@@ -1833,9 +1855,36 @@ void network_manager::send_udp_chunks_to_peer(const std::shared_ptr<peer_info_t>
     }
 }
 
+void network_manager::set_v2_frame_tap(v2_frame_tap_t tap)
+{
+    std::shared_ptr<v2_frame_tap_t> holder;
+    if (tap) {
+        holder = std::make_shared<v2_frame_tap_t>(std::move(tap));
+    }
+    std::lock_guard<std::mutex> lock(_v2_tap_mutex);
+    _v2_tap = std::move(holder);
+}
+
 void network_manager::broadcast_v2_frame(const uint8_t* frame, size_t frame_len,
                                          const uint8_t* pcm, size_t pcm_len, uint8_t flags)
 {
+    // Cloud-relay tap: runs first, on the capture thread, before the LAN fan-out. The callback
+    // only enqueues into a bounded queue (no network I/O) and must never throw into the capture
+    // thread. Null by default: no behaviour change.
+    if (frame && frame_len >= pcm_v2::kHeaderSize) {
+        std::shared_ptr<v2_frame_tap_t> tap;
+        {
+            std::lock_guard<std::mutex> lock(_v2_tap_mutex);
+            tap = _v2_tap;
+        }
+        if (tap && *tap) {
+            try {
+                (*tap)(frame, frame_len, flags);
+            } catch (...) {
+                // A misbehaving tap must never disturb LAN capture.
+            }
+        }
+    }
     if (!_ioc || !frame || frame_len < pcm_v2::kHeaderSize) {
         return;
     }

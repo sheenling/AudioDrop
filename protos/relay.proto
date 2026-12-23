@@ -1,0 +1,170 @@
+/*
+   Copyright 2022-2024 mkckr0 <https://github.com/mkckr0>
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+*/
+
+// AudioDrop Relay v1 (ARP/1) control frames.
+//
+// Transport: TLS/TCP (default port 443), no ALPN. Every frame is
+//   u32le len | u8 type | body[len-1]
+// with 1 <= len <= 16384 (MEDIA frames <= 1500). Control frame bodies are
+// protobuf messages from this file:
+//
+//   0x01 AUTH          C->S  AuthRequest
+//   0x02 WELCOME       S->C  Welcome
+//   0x03 PUBLISH_REQ   C->S  PublishRequest
+//   0x04 PUBLISH_OK    S->C  PublishResult { ok = true }
+//   0x04 PUBLISH_ERR   S->C  PublishResult { ok = false, reason }
+//   0x05 SUBSCRIBE     C->S  Subscribe
+//   0x06 STREAM_EVENT  S->C  StreamEvent
+//   0x07 PING          both  Ping
+//   0x08 PONG          both  Pong
+//   0x09 ERROR         S->C  Error (server closes the connection afterwards)
+//   0x0A UNPUBLISH     C->S  Unpublish
+//   0x10 MEDIA         both  raw binary, not protobuf:
+//                            u16le stream_id | 14-byte AudioDrop v2 audio header | Opus payload
+//
+// The 14-byte v2 header is the LAN wire format (see protos/client.proto /
+// docs/03-protocol.md §7): magic 0x4441, version 2, flags (bit3 = Opus, must
+// be set on relay), seq, timestamp, payload_len (u16le), all little-endian.
+// The relay never rewrites seq / timestamp / payload.
+
+syntax = "proto3";
+
+package audiodrop.relay.v1;
+
+option go_package = "github.com/sheenling/AudioDrop/relay/internal/pb;pb";
+option java_package = "io.github.mkckr0.audio_share_app.relay.pb";
+option java_multiple_files = true;
+
+// 0x01, client -> server. First frame of a connection.
+message AuthRequest {
+  string token = 1;     // ad1.<b64url(payload)>.<b64url(hmac)> issued via the server's invite code
+  string room = 2;      // optional; if set it must equal the token's room
+  string identity = 3;  // optional; if set it must equal the token's id
+  string device = 4;    // human-readable device description, e.g. "Windows desktop", "Android"
+  uint32 proto_min = 5; // client minimum protocol version (1)
+  uint32 proto_max = 6; // client maximum protocol version (1)
+  uint32 caps = 7;      // capability bitmap; currently 0
+}
+
+message Grants {
+  bool pub = 1;
+  bool sub = 2;
+}
+
+message StreamInfo {
+  uint32 stream_id = 1;    // room-local, assigned by the server (1..65535)
+  string identity = 2;     // publisher identity (from the token)
+  string label = 3;        // publisher-chosen label
+  string source_kind = 4;  // "mic" | "device" | "tone" | "wav48" | "exec"
+  uint32 channels = 5;     // 1 or 2
+  uint32 frame_ms = 6;     // 10 or 20
+  uint32 bitrate_bps = 7;
+}
+
+message PeerInfo {
+  string identity = 1;
+  string device = 2;
+  Grants grants = 3;
+}
+
+// 0x02, server -> client. Reply to a valid AUTH.
+message Welcome {
+  uint64 session_id = 1;
+  uint32 heartbeat_ms = 2;     // server pings roughly every heartbeat_ms of idle
+  uint32 max_frame_bytes = 3;  // max u32le len value accepted (16384)
+  Grants grants = 4;
+  repeated StreamInfo streams = 5; // streams currently published in the room
+  repeated PeerInfo peers = 6;
+}
+
+// 0x03, client -> server.
+message PublishRequest {
+  Codec codec = 1;         // must be CODEC_OPUS
+  uint32 sample_rate = 2;  // must be 48000
+  uint32 channels = 3;     // 1 or 2
+  uint32 frame_ms = 4;     // 10 or 20
+  uint32 bitrate_bps = 5;
+  string label = 6;
+  string source_kind = 7;  // "mic" | "device" | "tone" | "wav48" | "exec"
+}
+
+enum Codec {
+  CODEC_UNSPECIFIED = 0;
+  CODEC_OPUS = 1;
+}
+
+// 0x04, server -> client. One type byte for both outcomes; ok tells them apart.
+message PublishResult {
+  uint32 stream_id = 1;
+  bool ok = 2;
+  string reason = 3; // empty when ok
+}
+
+// 0x05, client -> server. Unknown stream ids in add are ignored.
+message Subscribe {
+  repeated uint32 add = 1;
+  repeated uint32 remove = 2;
+}
+
+// 0x06, server -> client.
+message StreamEvent {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    JOINED = 1; // a new stream was published
+    LEFT = 2;   // the publisher sent UNPUBLISH
+    GONE = 3;   // the publisher disconnected and the stream was cleaned up
+  }
+  Kind kind = 1;
+  uint32 stream_id = 2;
+  string identity = 3;
+  StreamInfo stream = 4; // set on JOINED
+}
+
+// 0x07, both directions. The server sends PING after 5 s of idle; a client
+// may also send PING to measure RTT. PONG echoes the nonce. 20 s without a
+// PONG or any other traffic closes the connection.
+message Ping {
+  uint64 nonce = 1;
+}
+
+// 0x08, both directions.
+message Pong {
+  uint64 nonce = 1;
+}
+
+// 0x09, server -> client. The server closes the connection right after.
+message Error {
+  enum Code {
+    CODE_UNSPECIFIED = 0;
+    BAD_REQUEST = 1;      // malformed frame or protobuf, invalid protocol range, frame length/limit violation
+    AUTH_FAILED = 2;      // bad HMAC, expired token, room/identity mismatch, missing grant
+    AUTH_TIMEOUT = 3;     // no AUTH within the auth window
+    REPLACED = 4;         // a newer connection took over this (room, identity)
+    FORBIDDEN = 5;        // role not granted (pub/sub)
+    LIMIT_EXCEEDED = 6;   // a server/room/connection limit would be exceeded
+    UNSUPPORTED = 7;      // AUTH protocol version range does not contain 1 (invalid PUBLISH_REQ fields are a non-fatal PUBLISH_RESULT, not ERROR)
+    PROTOCOL_ERROR = 8;   // out-of-order control frame (e.g. MEDIA before PUBLISH_OK) or bad MEDIA body
+    TIMEOUT = 9;          // heartbeat timeout
+    INTERNAL = 10;
+  }
+  Code code = 1;
+  string message = 2;
+}
+
+// 0x0A, client -> server.
+message Unpublish {
+  uint32 stream_id = 1;
+}

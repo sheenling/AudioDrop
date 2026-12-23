@@ -8,7 +8,7 @@ Prerequisites:
   provides MSVC, `cmake.exe`, `ninja.exe` and `vcvars64.bat`.
 - **vcpkg** — clone it somewhere and set the `VCPKG_ROOT` environment variable.
   The manifest `desktop/vcpkg.json` pulls the libraries (asio, spdlog, fmt,
-  protobuf, wil, opus, soxr, imgui) automatically on the first configure.
+  protobuf, wil, opus, soxr, imgui, openssl) automatically on the first configure.
 
 From a **x64 Native Tools Command Prompt** (so `cmake`/`ninja`/`cl` are on
 PATH), in the repo root:
@@ -63,12 +63,12 @@ The script:
 1. Finds vcpkg (`$VCPKG_ROOT`, `.toolchain/vcpkg`, `~/vcpkg`) or clones and
    bootstraps it into `~/vcpkg`.
 2. Installs the macOS-only manifest `desktop/macos/vcpkg.json` (asio, spdlog,
-   fmt, protobuf, opus, soxr, imgui with `osx-binding`, `metal-binding` and
+   fmt, protobuf, opus, soxr, openssl, imgui with `osx-binding`, `metal-binding` and
    `opengl3-binding`) for the host triplet (`x64-osx` on Intel, `arm64-osx` on
    Apple Silicon) with `MACOSX_DEPLOYMENT_TARGET=12.0`, so both the static
    libraries and the app target macOS 12.0. `desktop/vcpkg.json` stays
-   Windows-only. The first run compiles protobuf/abseil/opus/soxr/imgui and
-   takes several minutes.
+   Windows-only. The first run compiles protobuf/abseil/opus/soxr/imgui/openssl
+   and takes several minutes.
 3. Configures `desktop/app` with CMake (Ninja when available), builds
    `AudioDrop.app` + `pcm_v2_test` and runs the unit tests. ScreenCaptureKit is
    linked conditionally with `find_library`, so a macOS 12 SDK still builds the
@@ -170,8 +170,8 @@ keyPassword=...
 Without it, `assembleRelease` produces an unsigned APK; debug builds work out
 of the box. Output: one APK per phone ABI in
 `android/app/build/outputs/apk/release/`, named
-`AudioDrop-<version>-<abi>-release.apk` (for 0.2.1:
-`AudioDrop-0.2.1-arm64-v8a-release.apk` / `AudioDrop-0.2.1-armeabi-v7a-release.apk`);
+`AudioDrop-<version>-<abi>-release.apk` (for 0.3.0:
+`AudioDrop-0.3.0-arm64-v8a-release.apk` / `AudioDrop-0.3.0-armeabi-v7a-release.apk`);
 the release renames them to `AudioDrop-android-arm64.apk` / `AudioDrop-android-arm32.apk`.
 `splits.abi` ships arm64-v8a and armeabi-v7a; add `x86_64` to the split list
 for an emulator build.
@@ -199,18 +199,35 @@ cd android && ./gradlew :app:testDebugUnitTest
 ```
 
 ```bat
-cmake --build desktop\app\out\build\release --target pcm_v2_test
+cmake --build desktop\app\out\build\release --target pcm_v2_test relay_frame_test relay_loopback_test direct_loopback_test
 desktop\app\out\build\release\pcm_v2_test.exe
+desktop\app\out\build\release\relay_frame_test.exe
+desktop\app\out\build\release\relay_loopback_test.exe
+desktop\app\out\build\release\direct_loopback_test.exe
 ```
 
-On macOS, `desktop/build-macos.sh` builds and runs `pcm_v2_test` automatically
-(`desktop/app/out/build/macos-<arch>/pcm_v2_test` for a local checkout, or
-`$AUDIODROP_WORK_DIR/build/pcm_v2_test` on a shared folder).
+`relay_frame_test` covers the cloud relay frame/invite/base64 helpers;
+`relay_loopback_test` runs a real loopback TLS session against a test server
+implementing the same wire contract (wrong CA / wrong host must fail);
+`direct_loopback_test` drives real host/guest Direct LAN sockets over
+127.0.0.1 (pairing code, busy guest, bidirectional publish/MEDIA, UNPUBLISH,
+heartbeat, timeout) plus raw-socket protocol-error cases.
+The Go relay module has its own suite:
+
+```bash
+cd relay && go test -mod=vendor ./...
+```
+
+On macOS, `desktop/build-macos.sh` builds and runs `pcm_v2_test`,
+`relay_frame_test`, `relay_loopback_test` and `direct_loopback_test`
+automatically (`desktop/app/out/build/macos-<arch>/<test>` for a local
+checkout, or `$AUDIODROP_WORK_DIR/build/<test>` on a shared folder).
 
 `pcm_v2_test` is optional and not installed; it covers the PCM v2 header and
 framing, dither, adaptive drift, Opus round-trip and the uplink jitter buffer.
-The Android JVM tests cover the frame codec, jitter buffer, DSP helpers and
-Ktor datagram addressing.
+The Android JVM tests cover the frame codec, jitter buffer, DSP helpers,
+Ktor datagram addressing, the cloud relay helpers and the Direct LAN protocol
+policy.
 
 ## Repo layout
 
@@ -220,11 +237,11 @@ Ktor datagram addressing.
 | `LICENSE`, `NOTICE` | Apache-2.0 licence and third-party credits |
 | `desktop/app/` | the ImGui UI and app entry (`src/main.cpp`, resources) plus `macos_shell.mm` / `Info.plist.in` for the Cocoa/Metal/OpenGL shell |
 | `desktop/core/` | audio-share's capture/transport engine (WASAPI on Windows; ScreenCaptureKit + AUHAL under `src/macos/` on macOS) plus the PCM v2 framer, Opus wrapper and uplink jitter buffer |
-| `desktop/tests/` | optional C++ unit tests (`pcm_v2_test` target, not installed; built on Windows and macOS) |
-| `desktop/vcpkg.json` | Windows vcpkg manifest pinning the desktop libraries (asio, spdlog, fmt, protobuf, wil, opus, soxr, imgui) |
+| `desktop/tests/` | optional C++ unit tests (`pcm_v2_test`, `relay_frame_test`, `relay_loopback_test`, `direct_loopback_test`; not installed; built on Windows and macOS) |
+| `desktop/vcpkg.json` | Windows vcpkg manifest pinning the desktop libraries (asio, spdlog, fmt, protobuf, wil, opus, soxr, imgui, openssl) |
 | `desktop/macos/vcpkg.json` | macOS vcpkg manifest (same libraries without `wil`; imgui adds `osx-binding`, `metal-binding`, `opengl3-binding`) |
 | `desktop/build.ps1` | Windows helper: locates Visual Studio, maps the tree to `Z:` and runs CMake + Ninja |
-| `desktop/build-macos.sh` | macOS one-command build: vcpkg deps, CMake + Ninja build, `pcm_v2_test`, ad-hoc signing, `dist/AudioDrop-macos-<arch>.dmg` |
+| `desktop/build-macos.sh` | macOS one-command build: vcpkg deps, CMake + Ninja build, `pcm_v2_test` + `relay_frame_test` + `relay_loopback_test` + `direct_loopback_test`, ad-hoc signing, `dist/AudioDrop-macos-<arch>.dmg` |
 | `desktop/LICENSE.audio-share` | upstream audio-share licence (Apache-2.0) |
 | `desktop/installer/` | NSIS installer script + bundle payload (`README.txt`, `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt`) |
 | `tools/` | protocol smoke clients and helper scripts (`smoke_client_v2.py`, `smoke_client.py`, `uplink_client_v2.py`, …) |
@@ -232,4 +249,5 @@ Ktor datagram addressing.
 | `android/app/src/main/cpp/` | Opus JNI wrapper source + optional CMake recipe |
 | `android/app/src/main/assets/` | `third_party_licenses.txt` (shown in Settings → About) |
 | `android/app/src/test/` | JVM unit tests (`:app:testDebugUnitTest`) |
-| `protos/` | protobuf wire definition (`client.proto`, `AudioFormat`, used by both apps) |
+| `relay/` | optional cloud relay Go module: `audiodrop-server`, offline Linux package scripts (systemd, install/uninstall), `audiodrop-agent`; see `relay/README.md` |
+| `protos/` | protobuf wire definitions: `client.proto` (LAN `AudioFormat`, used by both apps) and `relay.proto` (cloud relay control frames) |

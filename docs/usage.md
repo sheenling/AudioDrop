@@ -24,6 +24,7 @@ brings the existing window back, even from the tray.
 | 链路 / Link | bind address (choose an adapter, `127.0.0.1` for local/adb reverse, or `0.0.0.0` for all) and port (default `42730`) |
 | 接收 / Receive | which output device plays the phone's audio; the two uplink lanes (本机麦克风 / 本机外放) are independent and are started from the phone |
 | 设置 / Settings | launch behaviour, log level, language, log folder, About |
+| 直连 / Direct | Direct LAN (ADP/1), no server: host or join another endpoint on the same network with an address, port and 6-digit pairing code; play the peer's audio and publish the Send-page capture (version 0.3.0) |
 
 Format details on 发送: **protocol** is `PCM v2` (default) or `PCM v1` legacy
 (`settings.ini` `proto_version=2|1`) and applies on the next connection.
@@ -153,7 +154,7 @@ protocol and ports as the Windows agent below.
 
 ## Android app
 
-Four tabs: **首页**, **注入**, **声音**, **设置**.
+Five tabs: **首页**, **注入**, **声音**, **直连**, **设置**.
 
 ### 首页 / Home
 
@@ -179,6 +180,36 @@ Four tabs: **首页**, **注入**, **声音**, **设置**.
   `已丢弃 N KiB（缓冲不足，可在「声音」页调大缓冲）`.
 
 The two directions are independent: you can receive, send, both or neither.
+
+### 直连 / Direct
+
+Direct LAN (0.3.0) links two AudioDrop endpoints on the same network without a
+server — phone ↔ phone, phone ↔ computer or computer ↔ computer over Wi-Fi, a
+phone hotspot, USB tethering, an Ethernet cable or `adb reverse`. It is always
+available (no master switch) and does not change the PC-hosted LAN mode or the
+cloud relay.
+
+- **主机 / Host (this device)** — port (default `42740`), then **开始主机 /
+  Start hosting**. The tab shows a fresh 6-digit pairing code (new for every
+  start) and this device's local IPv4 addresses (including `169.254.x.x` for a
+  direct Ethernet cable); give the other device one address, the port and the
+  code. One guest is accepted at a time; the host keeps listening after a guest
+  leaves and refuses extra connections without disturbing the active one.
+- **加入主机 / Join a host** — enter the host address, port and 6-digit code,
+  then **连接 / Connect**. There is one attempt and no automatic reconnect: if
+  it fails, check the values and retry.
+- **Status** — state, last error, peer device, RTT, session id, rx/tx bytes and
+  media frames, the received stream's label/source/channels/frame/bitrate and
+  the local jitter/PLC/late/drop counters while listening.
+- **Publish** — 关闭 / 麦克风 / 设备音频 (Off / Microphone / Device audio) sends
+  this phone's audio to the peer; device audio needs Android 10+, the
+  microphone permission and screen-capture consent, exactly as for the cloud
+  relay. Publishing is enabled while a peer is connected.
+- **Injection** — “将直连收到的声音注入” feeds the peer's audio into the
+  injection channel when injection is attached and the Home receive mode is
+  注入 or 外放 + 注入 (same gate as the cloud relay).
+- Direct LAN is **plaintext** on the local network; the pairing code only
+  gates joining and does not encrypt audio. Use it on trusted networks only.
 
 ### 注入 / Injection
 
@@ -297,3 +328,66 @@ started from the app itself, so the ball asks you to open AudioDrop for
 | 42730 UDP | playback media (PC → phone); 4-byte playback-id registration (phone → PC) | both |
 | 42731 TCP | v2 downlink for loopback / `adb reverse` (u32 id, then u16 len + frame) | PC → phone |
 | 42732 TCP/UDP | uplink media + 4-byte lane-id registration | phone → PC |
+| 42740 TCP (configurable) | optional Direct LAN (ADP/1): host listens, one guest connects; plain TCP, no TLS | one host ↔ one guest |
+| 443 TCP (configurable) | optional cloud relay (clients connect outbound to the server) | client ↔ server |
+
+## Cloud relay (optional, desktop + Android)
+
+The cloud relay connects endpoints that are not on the same LAN. It is off by
+default and changes nothing while disabled.
+
+1. On the Linux server, install the offline package and create an invite
+   (details: `relay/README.md` and `relay/deploy/README.txt` in the server
+   package):
+   `audiodrop-server invite --dir /etc/audiodrop --room home --id my-phone --pub --sub`
+2. Desktop: Settings → Cloud relay → turn **Cloud relay** on, open the Cloud
+   page, paste the `AD1.…` invite code, press Import — compare the CA SHA-256
+   fingerprint with the server administrator — then Connect.
+   Android: 设置 → 云端 / Settings → Cloud relay → enable the master switch,
+   open Cloud / Room, paste the invite, Import, Connect.
+3. Room streams appear with their label and publisher; tick the streams to
+   subscribe. Listen mode selects one stream, a mix of all subscribed streams,
+   or server-side sources only (`tone` / `wav48` / `exec`). Cloud audio plays
+   on the speaker; on Android an explicit send-cloud-audio-to-injection switch
+   feeds it to the injection path when injection is attached.
+4. Publishing: desktop publishes its current Send-page capture (set the codec
+   to Opus — the page switches and notes that it applies after Stop → Start).
+   Android offers Off / Microphone / Device audio (screen-capture consent) as
+   the cloud publish source.
+5. Turning the master switch off hides the cloud pages, disconnects, and
+   removes the network callback and foreground service.
+
+Troubleshooting: cannot connect → check the server port/firewall, the
+host:port inside the invite, and that the device clock is roughly correct
+(tokens expire); certificate errors mean the invite CA does not match the
+server or the invite host is not in the certificate SANs (reissue with
+`audiodrop-server reissue-cert --host ...` and hand out a fresh invite).
+
+## Direct LAN (optional, no server)
+
+Direct LAN pairs two endpoints directly over TCP (default port `42740`) on the
+same local network: phone ↔ phone, PC ↔ PC or phone ↔ PC, over Wi-Fi, a hotspot,
+USB tethering, an Ethernet cable (`169.254.x.x` link-local addresses are shown
+by the desktop host) or `adb reverse`. No relay server and no account; it is
+always available, and the PC-hosted LAN mode and cloud relay are unchanged.
+
+1. On the host: desktop **直连 / Direct** page or Android **直连 / Direct** tab →
+   choose the port (default `42740`) → **开始监听 / Start hosting**. The page
+   shows the local IPv4 addresses, the port and a fresh 6-digit pairing code.
+2. On the guest: enter any host address, the port and the 6-digit code →
+   **连接 / Connect**. One guest at a time; a failed attempt is reported and
+   retried manually (no automatic reconnect).
+3. Either side may publish: desktop — tick **发布本机采集（给对端收听）/
+   Publish local capture to the peer** and run the Send-page capture with codec
+   Opus (the checkbox switches the codec to Opus and notes that Stop → Start is
+   needed; turning publish on does not start capture by itself, use Start/Stop
+   on the Status page); Android — **关闭 / 麦克风 / 设备音频** in the Publish card
+   (the usual microphone / screen-capture permissions apply).
+4. Received audio plays automatically on both sides; Android can additionally
+   send it to the injection path with the injection switch (it needs injection
+   attached and 注入 or 外放 + 注入 selected on 首页).
+5. **Stop hosting / 断开 / Disconnect** ends the session; the host returns to
+   listening after a guest leaves, the guest returns to idle.
+
+Direct LAN is plaintext on the local network: the 6-digit pairing code only
+gates joining and does not encrypt audio — use it on trusted networks only.

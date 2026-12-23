@@ -164,43 +164,48 @@ object PlaybackCapture {
         @Volatile
         private var savedVolume = -1
 
-        /** True while the downlink is audibly using the phone speaker. */
-        @Volatile
-        private var downlinkActive = false
+        /**
+         * Lanes that want STREAM_MUSIC muted (cloud/Direct device publish, uplink playback
+         * capture). A set of owner tokens, not a single flag: with two lanes active, stopping one
+         * must not restore the speaker (double audio / feedback) or re-mute it while another
+         * lane is still playing.
+         */
+        private val muteOwners = mutableSetOf<String>()
 
-        /** True while the playback uplink lane is capturing and wants the phone quiet. */
-        @Volatile
-        private var laneWantsMute = false
+        /** Owners currently playing an audible downlink (LAN player, cloud/Direct mixer). */
+        private val downlinkOwners = mutableSetOf<String>()
 
-        /** Mutes the phone speaker unless the downlink is using it. Idempotent. */
+        /** Mutes the phone speaker unless a downlink is using it. Idempotent per [owner]. */
         @Synchronized
-        fun mute(context: Context) {
-            laneWantsMute = true
+        fun mute(context: Context, owner: String = "default") {
+            muteOwners.add(owner)
             applyMuteIfPossible(context.applicationContext)
         }
 
-        /** Restores the pre-mute volume; only acts when [mute] actually took effect, else user silence would become sound. */
+        /** Drops [owner]'s mute wish; restores the pre-mute volume once no lane wants it quiet. */
         @Synchronized
-        fun restore(context: Context) {
-            laneWantsMute = false
-            restoreNow(context.applicationContext)
+        fun restore(context: Context, owner: String = "default") {
+            muteOwners.remove(owner)
+            if (muteOwners.isEmpty()) {
+                restoreNow(context.applicationContext)
+            }
         }
 
         /**
-         * Called by AudioPlayer when its speaker output starts or stops being audible. Muting
-         * yields while the downlink plays (STREAM_MUSIC is global), then re-applies afterwards
-         * if the playback lane is still sending.
+         * Called by a downlink player/mixer when its speaker output starts or stops being
+         * audible. Muting yields while any downlink plays (STREAM_MUSIC is global), then
+         * re-applies once the last downlink stops and some lane still wants the phone quiet.
          */
         @Synchronized
-        fun setDownlinkActive(context: Context, active: Boolean) {
-            if (downlinkActive == active) {
+        fun setDownlinkActive(context: Context, active: Boolean, owner: String = "default") {
+            val changed = if (active) downlinkOwners.add(owner) else downlinkOwners.remove(owner)
+            if (!changed) {
                 return
             }
-            downlinkActive = active
             val app = context.applicationContext
             if (active) {
                 restoreNow(app)
-            } else if (laneWantsMute) {
+            } else if (muteOwners.isNotEmpty() && downlinkOwners.isEmpty()) {
                 applyMuteIfPossible(app)
             }
         }
@@ -227,7 +232,7 @@ object PlaybackCapture {
         }
 
         private fun applyMuteIfPossible(context: Context) {
-            if (muted || downlinkActive) {
+            if (muted || downlinkOwners.isNotEmpty()) {
                 return
             }
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return

@@ -26,3 +26,9 @@ val Context.networkConfigDataStore: DataStore<Preferences> by preferencesDataSto
 val Context.audioConfigDataStore: DataStore<Preferences> by preferencesDataStore(name = "audio_config")
 
 val Context.appSettingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "app_settings")
+
+/** Cloud relay invite/credential and room choices; app-private, never logged. */
+val Context.relayConfigDataStore: DataStore<Preferences> by preferencesDataStore(name = "relay_config")
+
+/** Direct LAN (ADP/1) host/join fields and UI choices; app-private. */
+val Context.directConfigDataStore: DataStore<Preferences> by preferencesDataStore(name = "direct_config")

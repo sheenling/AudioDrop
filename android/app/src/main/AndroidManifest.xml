@@ -96,6 +96,24 @@
             android:exported="false"
             android:foregroundServiceType="microphone|mediaProjection" />
 
+        <!-- Cloud relay (0.3.0): foreground service that keeps the relay session alive with the
+             screen off. Only started when cloud_relay_enabled is ON; mediaPlayback is always
+             declared, microphone / mediaProjection only while the user enabled that publish source
+             (RelayService.setTypes mirrors UplinkService). -->
+        <service
+            android:name=".service.RelayService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback|microphone|mediaProjection" />
+
+        <!-- Direct LAN (0.3.0): foreground service owning a plain-TCP ADP/1 host/guest session
+             (docs/20-direct-lan.md). Same dynamic types as RelayService: mediaPlayback always,
+             microphone / mediaProjection only while that publish source is active. Always
+             available (no master switch). -->
+        <service
+            android:name=".service.DirectService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback|microphone|mediaProjection" />
+
         <service
             android:name=".service.QsTileService"
             android:exported="true"

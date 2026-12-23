@@ -1,13 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
    Android 12+ backup rules. Same reasoning as backup_rules.xml: settings may travel, the ADB private
-   key in filesDir/adb must not.
+   key in filesDir/adb must not, and the Cloud relay token / Direct LAN pairing code
+   (datastore/relay_config.preferences_pb, datastore/direct_config.preferences_pb) are credentials
+   that stay on the device.
 -->
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="file" path="adb" />
+        <exclude domain="file" path="datastore/relay_config.preferences_pb" />
+        <exclude domain="file" path="datastore/direct_config.preferences_pb" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="adb" />
+        <exclude domain="file" path="datastore/relay_config.preferences_pb" />
+        <exclude domain="file" path="datastore/direct_config.preferences_pb" />
     </device-transfer>
 </data-extraction-rules>
