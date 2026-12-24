@@ -30,6 +30,7 @@ import io.github.mkckr0.audio_share_app.relay.pb.Unpublish
 import io.github.mkckr0.audio_share_app.relay.pb.Welcome
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.BindException
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -294,13 +295,10 @@ class DirectClient(
     private fun runHost(port: Int, code: String, token: Long) {
         val server: ServerSocket
         try {
-            server = ServerSocket()
-            server.reuseAddress = true
-            server.bind(InetSocketAddress("0.0.0.0", port), 8)
-            server.soTimeout = ACCEPT_POLL_MS
+            server = bindHostListener(port, token)
         } catch (t: Throwable) {
             Log.w(tag, "listen on port $port failed: ${t.javaClass.simpleName}: ${t.message}")
-            failHostStartup("listen on port $port failed: ${t.message ?: t.javaClass.simpleName}", token)
+            failHostStartup(hostBindError(port, t), token)
             return
         }
         val installed = synchronized(lifecycleLock) {
@@ -393,6 +391,48 @@ class DirectClient(
         }
         synchronized(lifecycleLock) {
             if (hostThread === Thread.currentThread()) hostThread = null
+        }
+    }
+
+    /**
+     * Binds the host listener, retrying briefly while the port is transiently busy.
+     *
+     * The default Direct port 42740 lies inside Android's ephemeral port range (32768–60999), so an
+     * unrelated outgoing connection can hold it for a moment (observed FIN_WAIT1) and make bind()
+     * fail with EADDRINUSE even with reuseAddress = true: Linux only allows SO_REUSEADDR to share
+     * a port with sockets that also set SO_REUSEADDR, and ordinary client sockets do not. Waiting
+     * for that socket to go away fixes the real-device failure without changing the protocol
+     * default; Stop / a new start token aborts the wait immediately.
+     */
+    private fun bindHostListener(port: Int, token: Long): ServerSocket {
+        val deadlineNs = System.nanoTime() + HOST_BIND_RETRY_WINDOW_NS
+        while (true) {
+            val server = ServerSocket()
+            try {
+                server.reuseAddress = true
+                server.bind(InetSocketAddress("0.0.0.0", port), 8)
+                server.soTimeout = ACCEPT_POLL_MS
+                return server
+            } catch (t: Throwable) {
+                runCatching { server.close() }
+                val stillWanted = synchronized(lifecycleLock) {
+                    running && role == Role.HOST && runToken == token
+                }
+                if (!stillWanted || t !is BindException || System.nanoTime() >= deadlineNs) {
+                    throw t
+                }
+                Log.i(tag, "listen on port $port busy (${t.message}); retrying")
+                Thread.sleep(HOST_BIND_RETRY_STEP_MS)
+            }
+        }
+    }
+
+    private fun hostBindError(port: Int, t: Throwable): String {
+        val base = "listen on port $port failed: ${t.message ?: t.javaClass.simpleName}"
+        return if (t is BindException && port in 32768..60999) {
+            "$base (port in ephemeral range: wait a moment or pick another port)"
+        } else {
+            base
         }
     }
 
@@ -1270,6 +1310,8 @@ class DirectClient(
     companion object {
         private const val CONNECT_TIMEOUT_MS = 5_000
         private const val ACCEPT_POLL_MS = 250
+        private const val HOST_BIND_RETRY_WINDOW_NS = 5_000_000_000L
+        private const val HOST_BIND_RETRY_STEP_MS = 250L
         private const val READ_POLL_MS = 250
         private const val JOIN_TIMEOUT_MS = 1_000L
         private const val WRITER_JOIN_MS = 500L

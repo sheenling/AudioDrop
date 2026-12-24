@@ -70,11 +70,12 @@ The script:
    Windows-only. The first run compiles protobuf/abseil/opus/soxr/imgui/openssl
    and takes several minutes.
 3. Configures `desktop/app` with CMake (Ninja when available), builds
-   `AudioDrop.app` + `pcm_v2_test` and runs the unit tests. ScreenCaptureKit is
-   linked conditionally with `find_library`, so a macOS 12 SDK still builds the
-   microphone-only capture path. If the test binary is missing
-   (`$BUILD_DIR/pcm_v2_test` or `$BUILD_DIR/Release/pcm_v2_test`), the script
-   stops instead of packaging untested code.
+   `AudioDrop.app` plus `pcm_v2_test`, `relay_frame_test`, `relay_loopback_test`
+   and `direct_loopback_test`, and runs all four. ScreenCaptureKit is linked
+   conditionally with `find_library`, so a macOS 12 SDK still builds the
+   microphone-only capture path. If any test binary is missing (under
+   `$BUILD_DIR` or `$BUILD_DIR/Release`), the script stops instead of packaging
+   untested code; a test failure also aborts before signing/packaging.
 4. Normalizes the bundle permissions (directories 755, files 644,
    `Contents/MacOS/*` 755), ad-hoc signs it (`codesign --force --deep --sign -`)
    and checks the result: `plutil -lint` on `Contents/Info.plist`,
@@ -113,10 +114,12 @@ there, copying only the finished DMG back to `dist/`.
 
 Output: `dist/AudioDrop-macos-x64.dmg` on an Intel Mac or
 `dist/AudioDrop-macos-arm64.dmg` on an Apple Silicon Mac. Only the x64 DMG is
-built by the current release flow; build `arm64` on an arm64 Mac with the same
-script (the x64 package runs on Apple Silicon through Rosetta 2; Apple has said
-macOS 26 is the last Intel Mac release and Rosetta 2 runs through macOS 27, so
-an arm64 build is the long-term option for Apple Silicon).
+built by the current release flow (0.3.0 rebuilt 2026-12-24 on macOS 15.8.1
+x86_64: 5,724,855 B, bundle 4 files, `AudioDrop` 13,172,896 B with OpenSSL
+3.5.10 static, all four tests passing); build `arm64` on an arm64 Mac with the
+same script (the x64 package runs on Apple Silicon through Rosetta 2; Apple has
+said macOS 26 is the last Intel Mac release and Rosetta 2 runs through macOS 27,
+so an arm64 build is the long-term option for Apple Silicon).
 
 ## Windows installer (NSIS)
 

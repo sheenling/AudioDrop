@@ -49,10 +49,10 @@ unchanged 42730 LAN protocol:
   its TLS / private-CA / token model. The desktop app gains a **Direct** page;
   Android gains a **直连 / Direct** tab.
 
-The 0.3.0 Windows installer, `relay` packages and both Android APKs are built
-from this tree; the macOS DMG remains 0.2.1 until it is rebuilt on a Mac with
-`desktop/build-macos.sh`, and 0.2.0 remains the last build tested on a real
-Android phone.
+The 0.3.0 Windows installer, macOS DMG, `relay` packages and both Android APKs
+are built from this tree (the macOS 0.3.0 DMG was rebuilt on 2026-12-24 on
+macOS 15.8.1 x86_64 with the same Direct and Cloud pages). 0.2.0 remains the
+last build tested on a real Android phone.
 
 ## Features
 
@@ -76,7 +76,7 @@ Android phone.
 | | |
 |---|---|
 | Windows | 10 / 11, 64-bit. The installer is per-user (no admin). A machine without the VC++ 2015-2022 redistributable needs it installed. |
-| macOS | 12.0+ deployment target (Monterey or newer); runtime-tested only on macOS 15.8.1 (12–14 and 26+ are untested). The shipped `x64` DMG is for Intel Macs; on Apple Silicon run it through Rosetta 2 or build the native `arm64` package on an arm64 Mac (Apple has said macOS 26 is the last Intel Mac release and Rosetta 2 runs through macOS 27). System-sound capture needs macOS 13+ (mic capture, uplink and UI are designed to work on 12+). UI is Cocoa + Metal (layer-backed view) with an OpenGL 3.2 Core fallback for Macs/VMs without Metal (OpenGL is deprecated; use a Metal-capable Mac on 26+). The bundle includes the canonical app icon, localized App/Window menus, saves and clamps its window frame, writes `settings.ini` atomically, and runs only one instance (an `flock` lock; a second launch brings the existing window back, including from the background). The Mac UI uses a 0.84× type scale (13.02 pt body, 19.32 pt headings) and a 720×480 pt default window (min 680×430 pt) so it stays readable yet compact beside the menu bar and Dock even on a 1280×800 MacBook screen. |
+| macOS | 12.0+ deployment target (Monterey or newer); the 0.3.0 `x64` DMG was built and runtime-tested only on macOS 15.8.1 x86_64 (12–14 and 26+ are untested; TCC-granted capture, real Metal and live Cloud/Direct peer sessions were not exercised there). OpenSSL 3.5.10 is linked statically for the optional cloud relay; Direct LAN uses plain TCP. The shipped `x64` DMG is for Intel Macs; on Apple Silicon run it through Rosetta 2 or build the native `arm64` package on an arm64 Mac (Apple has said macOS 26 is the last Intel Mac release and Rosetta 2 runs through macOS 27). System-sound capture needs macOS 13+ (mic capture, uplink and UI are designed to work on 12+). UI is Cocoa + Metal (layer-backed view) with an OpenGL 3.2 Core fallback for Macs/VMs without Metal (OpenGL is deprecated; use a Metal-capable Mac on 26+). The bundle includes the canonical app icon, localized App/Window menus, saves and clamps its window frame, writes `settings.ini` atomically, and runs only one instance (an `flock` lock; a second launch brings the existing window back, including from the background). The Mac UI uses a 0.84× type scale (13.02 pt body, 19.32 pt headings) and a 720×480 pt default window (min 680×430 pt) so it stays readable yet compact beside the menu bar and Dock even on a 1280×800 MacBook screen. |
 | Android | 7.0+ (API 24). 麦克风 injection: Android 12+. 本机外放 capture: Android 10+. |
 | Network | Same LAN, Wi-Fi or USB tethering (or `adb reverse`). Nothing is exposed to the internet — but see the trusted-network note under [Notes](#notes). |
 
@@ -85,7 +85,7 @@ Android phone.
 | File | For |
 |---|---|
 | `AudioDrop-windows-x64.exe` | Windows 10/11 installer — choose the folder, shortcuts, optional launch (version 0.3.0) |
-| `AudioDrop-macos-x64.dmg` | Intel Macs, macOS 12.0+ — version 0.2.1 (rebuild 0.3.0 on a Mac with `desktop/build-macos.sh`); drag `AudioDrop.app` to Applications; ad-hoc signed (not notarized) |
+| `AudioDrop-macos-x64.dmg` | Intel Macs, macOS 12.0+ — version 0.3.0 (built 2026-12-24 on macOS 15.8.1, OpenSSL 3.5.10 static); drag `AudioDrop.app` to Applications; ad-hoc signed (not notarized); on Apple Silicon run via Rosetta 2 or build `arm64` with `desktop/build-macos.sh` |
 | `AudioDrop-android-arm64.apk` | most phones (arm64-v8a) — version 0.3.0 (3019) |
 | `AudioDrop-android-arm32.apk` | older 32-bit phones (armeabi-v7a) — version 0.3.0 (3019) |
 | `AudioDrop-server-linux-amd64.zip` | offline Linux x86_64 relay server package (server, install/uninstall scripts, systemd unit, operator README; the optional agent is built on Linux with libopus) — version 0.3.0 |

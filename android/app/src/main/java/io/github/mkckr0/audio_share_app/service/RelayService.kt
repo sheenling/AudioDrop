@@ -46,6 +46,7 @@ import io.github.mkckr0.audio_share_app.model.RelaySessionConfig
 import io.github.mkckr0.audio_share_app.model.appSettingsDataStore
 import io.github.mkckr0.audio_share_app.model.getBoolean
 import io.github.mkckr0.audio_share_app.ui.MainActivity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -144,10 +145,6 @@ class RelayService : Service() {
     /** A publish request arrived while an open was in flight; re-checked when it finishes. */
     @Volatile
     private var publishRetry = false
-
-    /** True while this service muted the phone speaker for device-audio capture publishing. */
-    @Volatile
-    private var devicePublishMute = false
 
     // Device-audio projection grant.
     @Volatile
@@ -255,84 +252,92 @@ class RelayService : Service() {
     private suspend fun beginSession(gen: Int) {
         val startCfg = config ?: return
 
-        // 1. Mixer (listening). A failure is reported but does not prevent publishing.
+        // Local ownership until the atomic install below: an early return, a cancellation at any
+        // suspension point or an exception releases whatever was already started here (mixer
+        // thread, Wi-Fi locks). Once handedOff is set, teardown owns mixer / locks / client.
         var mix: RelayMixer? = null
+        var locks: List<WifiManager.WifiLock> = emptyList()
+        var handedOff = false
         try {
-            val m = RelayMixer(appContext)
-            m.setMode(startCfg.room.listenMode)
-            m.setSelectedStream(startCfg.room.selectedStreamId)
-            m.setSubscribed(startCfg.room.subscribed)
-            m.setFeedInjection(startCfg.room.injectEnabled)
-            m.updateStreams(emptyList())
-            val ok = withContext(Dispatchers.IO) { m.start() }
-            if (ok) {
+            // 1. Mixer (listening). A failure is reported but does not prevent publishing.
+            try {
+                val m = RelayMixer(appContext)
+                m.setMode(startCfg.room.listenMode)
+                m.setSelectedStream(startCfg.room.selectedStreamId)
+                m.setSubscribed(startCfg.room.subscribed)
+                m.setFeedInjection(startCfg.room.injectEnabled)
+                m.updateStreams(emptyList())
+                // Publish the mixer to the cleanup path BEFORE start(): the caller's job may be
+                // cancelled while the IO start is in flight, and the cancellation must still find
+                // and stop a mixer thread that was started.
                 mix = m
-            } else {
+                val ok = withContext(Dispatchers.IO) { m.start() }
+                if (!ok) {
+                    mix = null
+                    RelayController.onListeningError(appContext.getString(R.string.cloud_error_audio_output))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                runCatching { mix?.stop() }
+                mix = null
+                Log.w(tag, "mixer start failed: ${t.javaClass.simpleName}: ${t.message}")
                 RelayController.onListeningError(appContext.getString(R.string.cloud_error_audio_output))
             }
-        } catch (t: Throwable) {
-            Log.w(tag, "mixer start failed: ${t.javaClass.simpleName}: ${t.message}")
-            RelayController.onListeningError(appContext.getString(R.string.cloud_error_audio_output))
-        }
-        if (!isCurrentSession(gen)) {
-            runCatching { mix?.stop() }
-            return
-        }
+            if (!isCurrentSession(gen)) return
 
-        // 2. Wi-Fi locks: read the setting and acquire them locally (suspends on DataStore). They
-        //    are only published in the atomic install below; a stale start releases them again.
-        val locks = collectWifiLocks(appContext)
-        if (!isCurrentSession(gen)) {
-            releaseLocks(locks)
-            runCatching { mix?.stop() }
-            return
-        }
+            // 2. Wi-Fi locks: read the setting and acquire them locally (suspends on DataStore).
+            //    They are only published in the atomic install below.
+            locks = collectWifiLocks(appContext)
+            if (!isCurrentSession(gen)) return
 
-        // 3. Relay client (connects and reconnects on its own thread).
-        val c = RelayClient(
-            appContext,
-            RelayClient.Config(
-                host = startCfg.invite.host,
-                port = startCfg.invite.port,
-                caDer = startCfg.invite.caDer,
-                token = startCfg.invite.token,
-                device = "Android",
-            ),
-            SessionListener(gen),
-        )
-        var stale = false
-        synchronized(lock) {
-            if (tearingDown || gen != generation.get() || !sessionActive) {
-                stale = true
-            } else {
-                // Install everything atomically under the same lock teardown uses to swap fields:
-                // a teardown either ran before this block (we see the bumped generation and bail
-                // without any side effect) or runs after it (and finds the client, mixer, network
-                // callback and Wi-Fi locks to clean up).
-                val latest = config ?: startCfg
-                // Re-apply the latest room choices: the user may have changed mode / stream /
-                // subscriptions / injection / publish source while the mixer was starting, when
-                // applyConfig could not reach the not-yet-published objects.
-                val m = mix
-                if (m != null) {
-                    m.setMode(latest.room.listenMode)
-                    m.setSelectedStream(latest.room.selectedStreamId)
-                    m.setSubscribed(latest.room.subscribed)
-                    m.setFeedInjection(latest.room.injectEnabled)
+            // 3. Relay client (connects and reconnects on its own thread).
+            val c = RelayClient(
+                appContext,
+                RelayClient.Config(
+                    host = startCfg.invite.host,
+                    port = startCfg.invite.port,
+                    caDer = startCfg.invite.caDer,
+                    token = startCfg.invite.token,
+                    device = "Android",
+                ),
+                SessionListener(gen),
+            )
+            synchronized(lock) {
+                if (tearingDown || gen != generation.get() || !sessionActive) {
+                    // Stale: the finally block releases the mixer and locks again.
+                } else {
+                    // Install everything atomically under the same lock teardown uses to swap
+                    // fields: a teardown either ran before this block (we see the bumped
+                    // generation and bail without any side effect) or runs after it (and finds
+                    // the client, mixer, network callback and Wi-Fi locks to clean up).
+                    val latest = config ?: startCfg
+                    // Re-apply the latest room choices: the user may have changed mode / stream /
+                    // subscriptions / injection / publish source while the mixer was starting,
+                    // when applyConfig could not reach the not-yet-published objects.
+                    val m = mix
+                    if (m != null) {
+                        m.setMode(latest.room.listenMode)
+                        m.setSelectedStream(latest.room.selectedStreamId)
+                        m.setSubscribed(latest.room.subscribed)
+                        m.setFeedInjection(latest.room.injectEnabled)
+                    }
+                    appliedPublishSource = latest.room.publishSource
+                    mixer = mix
+                    client = c
+                    installWifiLocksLocked(locks)
+                    c.setSubscriptions(latest.room.subscribed)
+                    registerNetworkCallbackLocked(gen)
+                    statsJob = serviceScope.launch { statsLoop(gen) }
+                    c.start()
+                    handedOff = true
                 }
-                appliedPublishSource = latest.room.publishSource
-                mixer = mix
-                client = c
-                installWifiLocksLocked(locks)
-                c.setSubscriptions(latest.room.subscribed)
-                registerNetworkCallbackLocked(gen)
-                statsJob = serviceScope.launch { statsLoop(gen) }
-                c.start()
             }
-        }
-        if (stale) {
-            releaseLocks(locks)
-            runCatching { mix?.stop() }
+        } finally {
+            if (!handedOff) {
+                releaseLocks(locks)
+                runCatching { mix?.stop() }
+            }
         }
     }
 
@@ -561,19 +566,17 @@ class RelayService : Service() {
      * keeps playing the captured audio too (the peer hears it and it can feed back into a mic).
      * SpeakerMute yields while the downlink is audible (RelayMixer reports it) and re-applies
      * the mute afterwards; these helpers keep the per-service ownership of the mute.
+     *
+     * SpeakerMute tracks owners in a thread-safe set, so both calls are idempotent and safe to
+     * issue unconditionally from any thread (no local "muted" flag that could race between the
+     * publisher coroutine and the client-callback cleanup).
      */
     private fun muteSpeakerForDevicePublish() {
-        if (!devicePublishMute) {
-            devicePublishMute = true
-            runCatching { PlaybackCapture.SpeakerMute.mute(appContext, "relay-device") }
-        }
+        runCatching { PlaybackCapture.SpeakerMute.mute(appContext, "relay-device") }
     }
 
     private fun restoreSpeakerForDevicePublish() {
-        if (devicePublishMute) {
-            devicePublishMute = false
-            runCatching { PlaybackCapture.SpeakerMute.restore(appContext, "relay-device") }
-        }
+        runCatching { PlaybackCapture.SpeakerMute.restore(appContext, "relay-device") }
     }
 
     /**
@@ -985,7 +988,11 @@ class RelayService : Service() {
             lastClientState = RelayClient.State.CONNECTED
             RelayController.onClientWelcome(grantsPub, grantsSub, streams, peerCount, serverCertSha256)
             mixer?.updateStreams(streams)
-            maybeStartPublish(gen)
+            // Dispatched: onWelcome runs on the client's reader thread under its ctrlLock, while
+            // publishing paths take publishLock first and then call into the client (ctrlLock).
+            // maybeStartPublish takes publishLock, so calling it here would nest the locks in the
+            // opposite order (ABBA). The coroutine reads the epoch after the bump above.
+            serviceScope.launch { maybeStartPublish(gen) }
             updateNotification()
         }
 

@@ -1,33 +1,36 @@
 # 16 · macOS 桌面端（Mac ↔ Android）
 
-> 状态：**macOS 移植已在 Intel Mac 上编译、单测、多轮审计修复与界面/启动实测通过**（2026-12-21 至 2026-12-22，macOS 15.8.1 x86_64，
-> VMware 虚拟机；版本 **0.2.1**，最后一轮按反馈把界面字号调大到 0.84×——正文 13.02 pt、标题 19.32 pt，默认窗口保持 720×480 pt——并做了
-> 一轮覆盖界面、生命周期、实时音频线程、网络与打包的全面检查与修复）。
-> 产物：`dist/AudioDrop-macos-x64.dmg`（2,945,627 字节，SHA-256
-> `6b4400083412cde8911e827831a7aec14ce768db952d29cc72891d6528195723`；`AudioDrop.app` + Applications 快捷方式，
-> 内置 `Contents/Resources/AppIcon.icns` 应用图标），ad-hoc 签名，最低 macOS 12.0，依赖库也按 12.0 构建。
+> 状态：**macOS 0.3.0 已在 Intel Mac 上重新构建、跑完四项单测并完成界面/启动/单实例/退出/打包实测**（2026-12-24，macOS 15.8.1 x86_64，
+> VMware 虚拟机）。0.3.0 新增两项可选/附加传输：**AudioDrop Relay 云端中继**（`cloud_relay` 默认关）与始终可用的
+> **Direct LAN / ADP/1 直连**（默认 TCP 42740）；既有 42730–42732 局域网协议与默认行为不变。macOS 端经 vcpkg 静态链接
+> OpenSSL 3.5.10，新增「直连 / Direct」与「云端 / Cloud」页面及对应 `cloud_*` / `direct_*` 设置键。
+> 产物：`dist/AudioDrop-macos-x64.dmg`（**5,724,855 字节**，SHA-256
+> **`bd2fec1de7f9a0dab409769ce07ed40dd152287a4d181074bc0673f307f1abb2`**；含 `AudioDrop.app` 与 Applications 快捷方式，
+> 内置 13,172,896 字节的 `Contents/MacOS/AudioDrop` 和 `Contents/Resources/AppIcon.icns`），ad-hoc 签名、未公证，
+> 最低 macOS 12.0，依赖库同样按 12.0 构建。
 > **部署目标为 macOS 12.0 及以上；运行时只在 macOS 15.8.1 上实测过**（macOS 12–14 与 26+ 未实跑，依据见 2.4）。
-> 构建命令仍是 `desktop/build-macos.sh`（自动装依赖、构建、跑单测、规范化权限、签名、打包并做产物自检）。首次运行需手动允许
-> 麦克风 / 屏幕与系统音频录制 / 本地网络（防火墙入站）；本机测试环境没有管理员密码、无法点击 TCC 授权弹窗，因此授权后的
-> 真实麦克风/系统声音采集与手机真机播放需按「实测结果与人工检查表」在真机上确认；本机验收以**“安装包能打开、主窗口正常
-> 显示、端口监听、单实例与退出正常”**为准。
+> 构建命令仍是 `desktop/build-macos.sh`（自动安装含 openssl 的 vcpkg 依赖、构建、跑 `pcm_v2_test` / `relay_frame_test` /
+> `relay_loopback_test` / `direct_loopback_test`、规范化权限、签名、打包并做产物自检）。首次运行需手动允许麦克风 /
+> 屏幕与系统音频录制 / 本地网络（防火墙入站）；本机测试环境没有管理员密码、无法点击 TCC 授权弹窗，因此授权后的真实
+> 麦克风/系统声音采集、手机真机播放，以及云端/直连的真实对端互连需按「实测结果与人工检查表」在真机确认；本机验收以
+> **“安装包能打开、主窗口与直连/云端页面显示正常、默认端口监听、单实例与退出正常”**为准。
 >
-> 本机没有 Metal（VMware 虚拟显卡），因此 macOS 界面新增 **OpenGL 3.2 Core 回退**；有 Metal 的 Mac 仍走
+> 本机没有 Metal（VMware 虚拟显卡），因此 macOS 界面使用 **OpenGL 3.2 Core 回退**；有 Metal 的 Mac 仍走
 > Metal。VM 里 TCC 权限弹窗无法自动点击，真实权限授予路径需人工点“允许”。
->
-> Windows 侧回归（2026-12-19）：共享核心改造 + `main.cpp` 平台分支后，已用 `desktop/build.ps1` 全量重建
-> `audiodrop.exe` 并通过 `pcm_v2_test`（`all passed`）；`desktop/vcpkg.json` 未改动，Windows 依赖清单不变。
-> 2026-12-21 与 2026-12-22 的 macOS 审计修复改了 Apple 分支、macOS 资源，以及共享核心（`pcm_v2`、`network_manager`）
-> 中不改变协议与平台接口的健壮性修复。2026-12-22 的统一 0.2.1 重建把 Windows 产物（`audiodrop.exe` / 安装包）与 Android
-> APK 也更新为 0.2.1 / 3018（APK 内的许可文件头也同步改为 0.2.1），协议与 macOS 包行为未变。
+> 0.2.1 的历史记录仍保留在第 4.2 节（其 DMG 2,945,627 字节、SHA-256
+> `6b4400083412cde8911e827831a7aec14ce768db952d29cc72891d6528195723` 备份在 `tmp/prev-dist-0.2.1/AudioDrop-macos-x64.dmg`，
+> 不再是 `dist/` 的当前文件）。本次只重建 macOS 产物；Windows/Android/Go 服务端保持 2026-12-23 的 0.3.0 产物不变。
+> 2026-12-21/22 的 0.2.1 审计修复（Apple 分支、图标、菜单、TCC、实时线程、生命周期与打包）全部保留在 0.3.0 中。
 
 ## 1. 目标
 
 - macOS 端与 Windows 端的桌面代理职责相同：**电脑声音 → 手机**（外放 / 注入）、**手机麦克风/手机输出 → 电脑**
   （上行两路），复用同一套协议（PCM v2 / Opus / v1 回退）与 `desktop/core` 里的传输、抖动缓冲、Opus、pcm_v2 framer。
-- 对 Android APK **零改动**：手机端连的还是同一个 TCP/UDP 端口组（`port`、`port+1`、`port+2`），
-  握手、`cmd_get_format_v2`、`cmd_uplink_start` 等完全一致。
-- 版本：桌面 `0.2.1`，`Info.plist` 最低系统 **macOS 12.0**（Monterey），二进制 `LC_BUILD_VERSION minos 12.0`；`build-macos.sh` 按主机架构出包（Intel 为 `x64`，Apple Silicon 为 `arm64`）。本次在 Intel Mac 上只构建了 `x64` 包，`arm64` 包需在 Apple Silicon Mac 上执行同一脚本。最低系统 12.0 的可行性依据见 2.4。
+- 0.3.0 起桌面端还可通过**云端中继**（可选、TLS + 私有 CA，默认关）或 **Direct LAN（ADP/1，纯 TCP 配对）**与手机或另一台电脑互连；
+  默认局域网 42730–42732 行为与手机端 LAN 协议完全未变。
+- 对 Android APK **零改动**（相对 0.3.0 统一版本）：默认局域网仍连同一个 TCP/UDP 端口组（`port`、`port+1`、`port+2`），
+  握手、`cmd_get_format_v2`、`cmd_uplink_start` 等完全一致；Android 端的 Cloud/Direct 是其 0.3.0 已有功能。
+- 版本：桌面 `0.3.0`（与 Windows/Android 统一），`Info.plist` 最低系统 **macOS 12.0**（Monterey），二进制 `LC_BUILD_VERSION minos 12.0`；`build-macos.sh` 按主机架构出包（Intel 为 `x64`，Apple Silicon 为 `arm64`）。本次在 Intel Mac 上只构建了 `x64` 包，`arm64` 包需在 Apple Silicon Mac 上执行同一脚本。最低系统 12.0 的可行性依据见 2.4。
 - 支持范围：**部署目标 macOS 12.0 及以上**（覆盖 macOS 12–15 与 26 及后续版本）；**本机只在 macOS 15.8.1 上实跑过**，macOS 12–14、26+ 未实跑，兼容性分析见 2.4。
 
 ## 2. 平台实现对照
@@ -40,6 +43,8 @@
 | 手机 → 电脑 播放（上行两路） | WASAPI render + 环形缓冲 + soxr | **AUHAL 输出单元** + 200 ms **无锁 SPSC 原子环形缓冲**（满丢最旧；原子槽 + 读写下标，回调内无互斥锁、无分配）+ 仅在设备标称采样率 ≠ 48 kHz 时用 soxr 重采样（`configure()` 预分配）；超过内部块大小的 slice 分块处理，欠载填零 |
 | 设备枚举 | MMDevice（WASAPI） | CoreAudio HAL：`endpoint_id` 存设备 **UID**（跨重启稳定），名称取 `kAudioObjectPropertyName`；`"default"` 解析为系统默认输入/输出；默认设备排第一 |
 | 网络 | asio（WinSock + iphlpapi） | 同一份 asio 代码；`get_address_list()` 的 `ifaddrs` 分支扩到 macOS：只取 `IFF_UP\|IFF_RUNNING` 的 IPv4 地址，排除回环、点对点（VPN/隧道）、169.254/16 链路本地与重复项；`select_default_address()` 用 `inet_pton` 校验并按正确的 RFC 1918 掩码选私网地址，跳过 169.254 与 0.0.0.0；macOS 的 UDP 无需 `SIO_UDP_CONNRESET` |
+| 云端中继（0.3.0，可选） | 共享 relay 客户端/混音器 + Cloud 页（Windows） | 同一份共享 `relay_client` / `relay_mixer` / `relay_publish` 代码，OpenSSL 3.5.10 由 vcpkg `x64-osx` 静态链接（`find_package(OpenSSL REQUIRED)`）；Cloud 页仅在 `cloud_relay=1` 时显示，设置 → 云端中继默认关；`settings.ini` 键 `cloud_relay/cloud_host/cloud_port/cloud_ca/cloud_token/cloud_listen_mode/cloud_single_stream/cloud_publish` |
+| Direct LAN（0.3.0） | 共享 `direct_peer` + Direct 页（Windows） | 同一份共享 `direct_peer`（asio 纯 TCP、无 TLS）与 `relay_mixer`（mix_all）；Direct 页始终可见（导航第 6 项）；默认端口 42740、6 位配对码、仅一个访客；`get_address_list(true)` 附带 169.254.x.x 链路本地地址；键 `direct_port/direct_host/direct_peer_port/direct_code/direct_publish` |
 | 界面 | ImGui + DX11 + Win32 | 同一份 `main.cpp` UI；`macos_shell.mm`（Cocoa 窗口 + 自定义 layer-backed Metal 视图 + 本地化主菜单 + 错误弹窗）+ `imgui_impl_osx` + `imgui_impl_metal`（`CAMetalLayer`；vcpkg imgui 1.93.1 的 `osx-binding`+`metal-binding`）。没有 Metal 的 Mac/VM（`MTLCreateSystemDefaultDevice()` 返回 nil）或 layer/命令队列不可用时自动回退到 `NSOpenGLView` + `imgui_impl_opengl3`（OpenGL 3.2 Core，必要时 Apple Software Renderer；vcpkg 增加 `opengl3-binding`） |
 | 设置/日志位置 | 可执行文件旁（便携） | `~/Library/Application Support/AudioDrop/`（`settings.ini`、`audiodrop.log`、`instance.lock`）；macOS 上 `settings.ini` 先写临时文件再原子 `rename`，写坏不会留下截断配置 |
 | 后台驻留 | 关闭到托盘 | 关闭窗口后驻留 Dock（设置里可关闭；关掉则关闭窗口即退出）；窗口被隐藏/最小化/遮挡时暂停渲染、串流继续 |
@@ -175,7 +180,8 @@
   `glViewport` + `ImGui_ImplOpenGL3_RenderDrawData` + `flushBuffer`（垂直同步间隔 1）。
 - 2026-12-21/22 在这台 VMware macOS 15.8.1 上实测：`MTLCreateSystemDefaultDevice()==nil`，OpenGL 软件渲染器可用；
   从 OpenGL 后缓冲抓帧确认中文、英文、五个页面、按钮、IP 地址、错误态在 0.84× 下的默认和最小窗口都正常渲染。
-  真实 Mac 的 Metal 路径（含 layer-backed 自定义视图）已编译、签名，但本机没有 Metal 设备，未实跑（见 4.3 风险 1）。
+  0.3.0 复测扩充到 6/7 个页面（直连与云端页，见 4.1）；真实 Mac 的 Metal 路径（含 layer-backed 自定义视图）已编译、签名，
+  但本机没有 Metal 设备，未实跑（见 4.4 风险 1）。
 
 ### 2.4 macOS 版本兼容性
 
@@ -210,7 +216,7 @@ macOS 12–14、26/27 均未实跑。** 以下是兼容性依据与注意事项�
 - **架构与 Rosetta**：`AudioDrop-macos-x64.dmg` 是 Intel x86_64。Intel Mac 原生运行；Apple Silicon（M 系列）运行 x64 版
   需安装 Rosetta 2。Apple 已宣布 macOS 26 是最后支持 Intel Mac 的版本、Rosetta 2 支持到 macOS 27（之后仅保留少量用途），
   长期在 Apple Silicon 上使用建议按第 3 节在 arm64 Mac 上用同一脚本生成原生 `arm64` 包（本 Intel 机无法代出/实测 arm64 包）。
-- **尚未实跑的部分**：macOS 12–14 与 26/27 上的启动、渲染与权限弹窗均未验证；首次在这些系统上运行请按 4.2 人工检查表确认。
+- **尚未实跑的部分**：macOS 12–14 与 26/27 上的启动、渲染与权限弹窗均未验证；首次在这些系统上运行请按 4.3 人工检查表确认。
 
 ## 3. 构建（在 Mac 上）
 
@@ -225,13 +231,14 @@ chmod +x build-macos.sh
 脚本流程：
 1. 找 vcpkg：`$VCPKG_ROOT` → 仓库 `.toolchain/vcpkg` → `~/vcpkg` → 都没有就 `git clone --filter=blob:none` + bootstrap 到 `~/vcpkg`。
 2. `MACOSX_DEPLOYMENT_TARGET=12.0 vcpkg install --triplet=<arm64-osx|x64-osx> --x-manifest-root=... --x-install-root=...`
-   （macOS 专用 manifest `desktop/macos/vcpkg.json`：asio/spdlog/fmt/protobuf/opus/soxr + imgui `osx-binding`+`metal-binding`+`opengl3-binding`；
+   （macOS 专用 manifest `desktop/macos/vcpkg.json`：asio/spdlog/fmt/protobuf/opus/soxr/openssl + imgui `osx-binding`+`metal-binding`+`opengl3-binding`；
    `desktop/vcpkg.json` 保持原样，Windows 构建清单完全不受影响）。带 `MACOSX_DEPLOYMENT_TARGET=12.0` 是为了让静态库也按
-   `minos 12.0` 编译（否则会跟随构建机系统版本，例如 15.0）。首次会从源码编译 protobuf/abseil/opus/soxr/imgui，约 8 分钟。
-3. CMake 配置并编译 `AudioDrop.app` + `pcm_v2_test`（`CMAKE_OSX_DEPLOYMENT_TARGET=12.0`；ScreenCaptureKit 用 `find_library`
-   条件链接，找不到时构建仅麦克风版本）。
-4. 运行 `pcm_v2_test`（framer 用例全量跑）。脚本先找 `$BUILD_DIR/pcm_v2_test`（兼容多配置生成器的 `$BUILD_DIR/Release/pcm_v2_test`），
-   **找不到测试二进制就报错退出、拒绝打包未测试的代码**；测试失败也会中止。
+   `minos 12.0` 编译（否则会跟随构建机系统版本，例如 15.0）。首次会从源码编译 protobuf/abseil/opus/soxr/openssl/imgui，耗时约 10+ 分钟
+   （OpenSSL 3.5.10 编译较久；可先把 `openssl-openssl-openssl-3.5.10.tar.gz` 放到 `~/vcpkg/downloads/` 避免下载失败）。
+3. CMake 配置并编译 `AudioDrop.app` + `pcm_v2_test` / `relay_frame_test` / `relay_loopback_test` / `direct_loopback_test`
+   （`CMAKE_OSX_DEPLOYMENT_TARGET=12.0`；ScreenCaptureKit 用 `find_library` 条件链接，找不到时构建仅麦克风版本；OpenSSL 静态链接）。
+4. 依次运行四项测试：`pcm_v2_test`、`relay_frame_test`、`relay_loopback_test`、`direct_loopback_test`。脚本先找 `$BUILD_DIR/<test>`
+   （兼容多配置生成器的 `$BUILD_DIR/Release/<test>`），**任一测试二进制找不到就报错退出、拒绝打包未测试的代码**；测试失败也会中止。
 5. 规范化 bundle 权限（目录 755、普通文件 644、`Contents/MacOS/*` 755）后再
    `codesign --force --deep --sign - --timestamp=none AudioDrop.app`（ad-hoc）——避免共享目录同步或 umask 带来的
    可执行位/权限差异进入签名包。随后做**产物自检**：`plutil -lint Contents/Info.plist`、
@@ -240,8 +247,8 @@ chmod +x build-macos.sh
    刷新 mtime（让 Finder/IconServices 重新读取新图标，见 2.2），`hdiutil create -format UDZO`，`hdiutil verify`，复制到
    `dist/AudioDrop-macos-<x64|arm64>.dmg` 并打印 SHA-256。
 
-最终 bundle 只有 4 个文件：`Contents/Info.plist`、`Contents/Resources/AppIcon.icns`、`Contents/MacOS/AudioDrop`（6,064,304 字节）
-和 `Contents/_CodeSignature/CodeResources`，没有 Qt/第三方动态库、PNG 或 iconset 残留。
+最终 0.3.0 bundle 只有 4 个文件：`Contents/Info.plist`、`Contents/Resources/AppIcon.icns`、`Contents/MacOS/AudioDrop`（13,172,896 字节）
+和 `Contents/_CodeSignature/CodeResources`，没有 Qt/第三方动态库、PNG 或 iconset 残留；OpenSSL 以静态库链入主二进制。
 
 共享目录（VMware `vmhgfs`，不支持符号链接且 clang 直接读源码会报 `source file is not valid UTF-8`）：
 脚本用 `ln -s` 探测，失败时把 `desktop/app`、`desktop/core`、`desktop/tests`、`desktop/macos`、`protos` 同步到本机
@@ -256,7 +263,70 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
 
 ## 4. 实测结果与人工检查表（Mac）
 
-### 4.1 已实测（2026-12-22，Intel x86_64，macOS 15.8.1 VMware 虚拟机）
+### 4.1 0.3.0 重建实测（2026-12-24，Intel x86_64，macOS 15.8.1 VMware 虚拟机）
+
+- **构建**：`PATH="$HOME/macbuild-tools/bin:$PATH" VCPKG_ROOT="$HOME/vcpkg" VCPKG_FORCE_SYSTEM_BINARIES=1 ./desktop/build-macos.sh`
+  全流程 `EXIT=0`（共享目录自动同步到 `~/audiodrop-build/src`，在 `~/audiodrop-build/build` 构建，只把 DMG 复制回 `dist/`）。
+  0.3.0 的共享代码首次在 clang/libc++ 下编译，只需修一处：`desktop/tests/relay_loopback_test.cpp` 的 POSIX 分支缺少
+  `#include <fcntl.h>`（`fcntl`/`F_GETFL`/`F_SETFL`/`O_NONBLOCK`），已在非 Windows 分支补上；其余共享源码、CMake 与 vcpkg 清单一次通过。
+  vcpkg 安装 `x64-osx` 依赖（含 OpenSSL 3.5.10，静态库全部按 `minos 12.0` 构建），首次编译 OpenSSL 耗时较长。
+- **单测（`build-macos.sh` 内实际运行）**：
+  - `pcm_v2_test: all passed`
+  - `relay_frame_test: all passed (411 checks)`
+  - `relay_loopback_test: all passed (70 checks)`（含真实 127.0.0.1 TLS loopback 与 POSIX socket 分支）
+  - `direct_loopback_test: all passed (889 checks)`（真实 127.0.0.1 host/guest socket、错误配对码 / 忙碌 / 心跳 / 超时 / 双向发布 / 取消，含 10 s AUTH_TIMEOUT 用例）
+- **包 / 签名 / 元数据（最终 DMG 与挂载后的 `AudioDrop.app`）**：
+  - DMG `dist/AudioDrop-macos-x64.dmg`：**5,724,855 字节**，SHA-256
+    `bd2fec1de7f9a0dab409769ce07ed40dd152287a4d181074bc0673f307f1abb2`；`hdiutil verify` 输出
+    `checksum ... is VALID`；只读挂载包含 `AudioDrop.app` 与 `Applications -> /Applications`。
+  - bundle 仅 4 个文件（`Info.plist`、`AppIcon.icns`、`AudioDrop`、`CodeResources`），目录 755 / 文件 644 / 可执行文件 755，
+    无 xattr、无 `._*` / `.DS_Store` / iconset / PNG 残留；发布二进制中无测试钩子字符串（`AUDIODROP_TEST*`、`AUDIODROP_GL_SNAPSHOT` 均不存在）。
+  - `Info.plist`（`plutil -lint` OK）：`CFBundleShortVersionString=0.3.0`、`CFBundleVersion=0.3.0`、
+    `CFBundleIdentifier=io.github.sheenling.AudioDrop`、`CFBundleIconFile=AppIcon`、`LSMinimumSystemVersion=12.0`、
+    `NSHighResolutionCapable=true`，四项权限用途说明（麦克风 / 屏幕录制 / 系统音频录制 / 本地网络）齐全。
+  - 可执行文件 `AudioDrop`：**13,172,896 字节**，SHA-256 `29109e35093d3720e0577751c92b5ace9086951d01ce52f2b20f326ecd26ddea`；
+    `file` 为 `Mach-O 64-bit executable x86_64`；`LC_BUILD_VERSION minos 12.0`、`sdk 15.5`；`otool -L` 共 19 项，全部为
+    `/System/Library/...` 或 `/usr/lib/...` 系统库，没有 `/usr/local`、`/opt/homebrew` 或第三方动态库；`strings` 含
+    `OpenSSL 3.5.10 1 Dec 2026`，`nm` 可见 `_SSL_CTX_new`（OpenSSL 已静态链入）。
+  - `codesign --verify --deep --strict --verbose=2`：`valid on disk` + `satisfies its Designated Requirement`；
+    `codesign -dv`：`Identifier=io.github.sheenling.AudioDrop`、`Format=app bundle with Mach-O thin (x86_64)`、
+    `Signature=adhoc`、`TeamIdentifier=not set`（ad-hoc、未公证）。
+  - 图标 `Contents/Resources/AppIcon.icns` 105,980 字节，SHA-256
+    `9ac522adca5248ed761041625112b7341842c2d149305a415bd59db9aa77e563`，与 `desktop/app/AppIcon.icns` 一致；`sips` 识别为
+    1024×1024 `icns`。
+- **启动 / 默认监听（最终 DMG 干净发布二进制，TCC 仍为拒绝状态）**：
+  - 从挂载 DMG `open AudioDrop.app` 启动成功，stdout/stderr 为空、进程存活；删除 `NSWindow Frame AudioDropMainWindow` 后重开，
+    主窗口为 **720×508 pt**（内容 720×480 pt，x=439, y=137，屏幕 1598×1043），退出时又把该帧记忆写回；记忆有最小尺寸帧时恢复为
+    680×458 pt（内容 680×430 pt）。
+  - `audiodrop.log` 记录 `tcp listen success on 0.0.0.0:42730`、`udp listen success on 0.0.0.0:42730`、`uplink ... 42732`、
+    `downlink tcp listen success on 0.0.0.0:42731`、`server started`，随后因 TCC 拒绝记录
+    `screencapturekit shareable content failed: 用户拒绝了应用程序、窗口、显示器捕捉的TCC` 与采集失败指引；`lsof` 实测监听
+    **TCP `*:42730` / `*:42731` / `*:42732` 与 UDP `*:42730` / `*:42732`**。
+  - `tools/smoke_client_v2.py 127.0.0.1 42730 2` 完成 TCP 握手并收到预期的 `PC CMD_ERROR reason=3`（采集未就绪），进程不崩溃。
+  - 直接运行第二份二进制：正常退出 0、stdout/stderr 为空、`audiodrop.log` 哈希与 mtime 不变、第一份继续存活；
+    `open -n AudioDrop.app` 后仍只有 1 个进程、日志哈希不变（flock 单实例 + LaunchServices 交接延续 0.2.1 行为）。
+  - 发送 SIGTERM：进程正常退出、日志出现 `server stopped`、42730–42732 全部监听关闭、`settings.ini` 原子保存（529 字节，
+    含 `cloud_*` / `direct_*` 全量默认键，无 `.tmp` 残留）。
+- **0.3.0 新增页面与设置键（本地临时钩子构建，钩子不在发布包内）**：
+  - `cloud_relay=0`（默认）时导航为 状态/发送/链路/接收/设置/直连（6 项，无云端）；`cloud_relay=1` 时出现第 7 项「云端 / Cloud」，
+    状态页与设置页正常，导航 7 项在 720×480 与 680×430 下均完整显示。设置页新增「云端中继（AudioDrop Relay）」开关卡片
+    （默认未勾选；下方说明开启后侧栏出现云端页，关闭时不创建中继客户端、不发起连接、不显示云端页，局域网功能保持不变）。
+  - 本地测试构建（只在 `~/audiodrop-build`，临时加入 `AUDIODROP_GL_SNAPSHOT` / `AUDIODROP_TEST_FORCE_RENDER` / `AUDIODROP_TEST_SIZE`，
+    **未进入共享源码或发布包**）用 OpenGL 后缓冲抓帧检查 0.84× 下的中文/英文：默认 720×480 与最小 680×430 的
+    直连页（主机端口 42740 / 开始监听；访客主机地址 / 端口 / 6 位配对码 / 连接；连接状态与发布卡片在下方，页面可纵向滚动）、
+    云端页（邀请码输入框、导入 / 连接、连接状态、房间音源与收听方式下拉框，纵向滚动）、状态页（7 项导航、地址卡片）与设置页。
+    文字不重叠 / 不溢出、卡片与下拉框边框完整、中文无 `?` 缺字、最小窗口无横向裁切，滚动条可到达下方卡片（截图在
+    `~/audiodrop-build/snaps030/`）。
+  - 设置持久化：写入 `cloud_relay=1`、`cloud_host=relay.example.test`、`cloud_port=8443`、`cloud_ca=AAAA`、
+    `cloud_token=ad1.aaaa.bbbb`、`cloud_listen_mode=1`、`cloud_single_stream=7`、`cloud_publish=1`、`direct_port=42741`、
+    `direct_host=127.0.0.1`、`direct_peer_port=42742`、`direct_code=123456`、`direct_publish=1` 后启动再退出，13 个键全部原样保留；
+    该次启动（未点按连接）日志只有退出时的 `relay: disconnected`，未写出 token。
+  - **未实测**：没有管理员密码 / TCC 授权，真实麦克风或系统声音采集、真实手机连接与播放仍未跑；Cloud 页的「导入 / 连接」
+    与真实 Go 中继服务器的 TLS 会话、Direct 页「开始监听 / 连接」与另一台设备（或本机 127.0.0.1 另一端）的真实界面互连未在本机点按验证；
+    协议与客户端核心由 `relay_loopback_test` / `direct_loopback_test` 的真实 socket loopback 覆盖，macOS 上的真实端到端互连仍需按
+    4.3 检查表人工确认。
+
+### 4.2 0.2.1 历史实测记录（2026-12-22，Intel x86_64，macOS 15.8.1 VMware 虚拟机）
 
 - **构建/依赖**：`./build-macos.sh` 全流程成功（EXIT=0，零编译警告）；`vcpkg_installed` 中静态库 `LC_BUILD_VERSION
   minos 12.0`；`AudioDrop` 只链接系统框架与 `/usr/lib` 系统库；`pcm_v2_test: all passed`（含本轮新增的 float32 立体声/
@@ -346,15 +416,15 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
      （停止块强引用会话）；AUHAL 麦克风 `MaximumFramesPerSlice` 失败记录警告（不致命）；macOS 的 `--page` 参数在
      `load_config()` 之后解析。
 - **未在 VM 自动验证**：TCC 弹窗无法在无人值守环境点击“允许”（本机也没有管理员密码），因此授权后的真实麦克风/系统声音、
-  手机真机互连播放、上行播放和关闭后台驻留按 4.2 人工确认。出问题先看 `~/Library/Application Support/AudioDrop/audiodrop.log`。
+  手机真机互连播放、上行播放和关闭后台驻留按 4.3 人工确认。出问题先看 `~/Library/Application Support/AudioDrop/audiodrop.log`。
 
-### 4.2 人工检查表（真机）
+### 4.3 人工检查表（真机）
 
 1. **安装/启动**：打开 `dist/AudioDrop-macos-x64.dmg`，把 `AudioDrop.app` 拖入 Applications（没有管理员密码时可直接从
    DMG 或桌面运行）。若 DMG 来自网络下载而被 Gatekeeper 拦截（macOS 15+ 没有右键直接打开，需「系统设置 → 隐私与
    安全性 → 仍要打开」，或 `xattr -dr com.apple.quarantine /Applications/AudioDrop.app`）。窗口出现（默认内容
    720×480 pt，可缩到 680×430 pt，正文约 13 pt），Dock/Finder 显示 AudioDrop 图标（靛蓝圆角方块 + 三条白色竖条），
-   中文/英文正常、无 `?` 缺字，状态页/发送/链路/接收/设置可切换，菜单栏有 AudioDrop 与 Window 菜单（⌘Q 退出、⌘W 关窗、
+   中文/英文正常、无 `?` 缺字，状态页/发送/链路/接收/设置/直连（开启云端中继后另有云端页）可切换，菜单栏有 AudioDrop 与 Window 菜单（⌘Q 退出、⌘W 关窗、
    ⌘M 最小化；界面语言切到 English 后菜单同步变英文）。Apple Silicon 机器建议用原生 arm64 包；跑 x64 包需 Rosetta 2。
 2. **麦克风源**：发送页选“电脑输入 · 麦克风”，启动服务 → 系统弹“允许访问麦克风”→ 点允许。手机连同一 Wi-Fi 填
    `Mac IP:42730`，手机“外放”应能听到 Mac 麦克风。日志应有 `microphone capture started`、`capture started`。
@@ -371,8 +441,17 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
    设置里“关闭窗口后继续在后台运行”开/关分别验证：关闭窗口后串流继续、再点 Dock 图标窗口恢复；关闭后台运行后关窗即退出；
    关窗驻留后再启动一次 AudioDrop（或双击 DMG/Applications 里的 App）应只唤回已有窗口而不产生第二份实例；采集等待中途
    点停止/退出应立即响应而不是卡住；Cmd+Q 退出后应保存配置并正常结束、无残留进程，日志有 `server stopped`。
+8. **Direct LAN（0.3.0）**：两台设备（Mac ↔ Android 或两台 Mac）同一 Wi-Fi / 热点 / 网线；一侧在「直连」页填本机端口
+   （默认 42740）点「开始监听」，另一侧填对端 IP、端口和 6 位配对码点「连接」；连接后先在状态/直连页开启「发布」，
+   另一端应听到本机麦克风/系统声音，再反向验证；配对码错误、对端已有一个访客、心跳超时应显示对应中文错误而不是卡死；
+   本机无真实对端实测，协议层由 `direct_loopback_test` 覆盖。
+9. **Cloud 中继（0.3.0，可选）**：按 `relay/deploy/README.txt` 起好 `audiodrop-server`（TLS + 私有 CA）后，在设置页
+   打开「云端中继（AudioDrop Relay）」，重启/重开窗口确认侧栏出现「云端」页；把服务器给的邀请码粘进输入框点「导入」
+   （或手填主机/端口/CA/令牌）再点「连接」，日志应出现连接成功且不打印 token；手机用同一邀请码连接后验证双向发布与
+   单路/多路混音；关闭云端中继开关后云端页消失、默认局域网 42730–42732 仍正常。本机未对真实 Go 中继做 TLS 点按互测，
+   客户端 TLS/配对由 `relay_loopback_test` 覆盖。
 
-### 4.3 仍存在的风险
+### 4.4 仍存在的风险
 
 1. **Metal 路径**：本机无 Metal，真实 Mac 的 `ADMainView` + `CAMetalLayer`（layer-backed）路径只编译未实跑；若真机出现
    Metal 渲染异常，可临时强制走 OpenGL 回退排查（回退代码已实测）。Metal 初始化失败已能在启动时回退/弹错。
@@ -385,10 +464,18 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
    开关并重启程序。
 5. **macOS 12–14、26/27 未实跑**：只在本机 macOS 15.8.1 验证过；更低版本依赖低部署目标、仅系统库与运行时可用性守卫，
    更高版本依赖旧 SDK 兼容模式与系统仍提供 OpenGL/Metal（OpenGL 已弃用，未来可能移除；有 Metal 的真机走 Metal）。
-   首次在这些系统上运行请按 4.2 逐项确认。
+   首次在这些系统上运行请按 4.3 逐项确认。
 6. **Apple Silicon 与 Rosetta**：当前 `dist/AudioDrop-macos-x64.dmg` 是 Intel 包，M 系列 Mac 需 Rosetta 2 或自行构建
    `arm64` 包；Apple 已宣布 macOS 26 是最后支持 Intel Mac 的版本、Rosetta 2 支持到 macOS 27，长期使用建议在 arm64 Mac 上
    用同一脚本构建原生包。本轮未在 Apple Silicon 上构建/实测。
+7. **0.3.0 Cloud / Direct 页未做真实界面端到端互连**：本机 TCC 受限且无管理员密码，本次只验证了页面/弹窗渲染与滚动、
+   13 个 `cloud_*` / `direct_*` 键的读写与默认行为、`cloud_relay=1` 启动不泄露 token、默认局域网 42730–42732 监听不变；
+   未点按 Cloud 页「导入 / 连接」对接真实 Go 中继 TLS 服务，也未点按 Direct 页「开始监听 / 连接」对接第二台设备。
+   协议/帧/混音/客户端核心由 `relay_frame_test`（411 项）、`relay_loopback_test`（70 项，真实 127.0.0.1 TLS）与
+   `direct_loopback_test`（889 项，真实 127.0.0.1 TCP）覆盖；cloud/direct 的真实对端互连需按 4.3 检查表补测。
+8. **OpenSSL 静态链接体积**：0.3.0 把 OpenSSL 3.5.10 静态链入，`AudioDrop` 二进制从 0.2.1 的 6,064,304 字节增至
+   13,172,896 字节，DMG 从 2,945,627 增至 5,724,855 字节；未做裁剪/upx，`otool -L` 仍只依赖系统库（19 项）。
+   arm64 构建需在同一 vcpkg 环境下重新编译 openssl（未在 Apple Silicon 实测）。
 
 ## 5. 改动文件清单
 
@@ -436,6 +523,11 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
   `Resources/AppIcon.icns`；`pcm_v2_test` 全平台。
 - `desktop/tests/pcm_v2_test.cpp` — 改用 `native_format`，framer 测试不再只在 `_WINDOWS` 下编译；本轮新增 float32
   立体声/单声道/6 声道、96k→48k、100 ms 大块 push、16-bit 大块 carry 用例，并修正 dither 容差断言。
-- `desktop/macos/vcpkg.json` — macOS 依赖清单（asio/spdlog/fmt/protobuf/opus/soxr + imgui `osx-binding`+`metal-binding`+`opengl3-binding`）；
+- `desktop/tests/relay_loopback_test.cpp` — 0.3.0 首次在 clang/libc++ 编译时，POSIX 分支补 `#include <fcntl.h>`
+  （`fcntl`/`F_GETFL`/`F_SETFL`/`O_NONBLOCK`）；Windows 分支行为不变。
+- `desktop/core/src/{relay_client,relay_mixer,relay_publish,direct_peer}.*`、`desktop/tests/{relay_frame,relay_loopback,direct_loopback}_test.cpp` —
+  0.3.0 共享新增源码，macOS 与 Windows 共用（OpenSSL 静态链接，asio 纯 TCP Direct）；`desktop/app/src/main.cpp` 新增
+  直连/云端页面与设置卡片，`build-macos.sh` 打包前运行上述四项测试。
+- `desktop/macos/vcpkg.json` — macOS 依赖清单（asio/spdlog/fmt/protobuf/opus/soxr/openssl + imgui `osx-binding`+`metal-binding`+`opengl3-binding`）；
   `desktop/vcpkg.json`（Windows）**保持原样未动**，避免触发 Windows 侧依赖重装。
 - `README.md` — 状态、产物表、构建任务行补充/更新 macOS 说明（DMG 产物与实测状态、0.84× 字号与最终校验值）。

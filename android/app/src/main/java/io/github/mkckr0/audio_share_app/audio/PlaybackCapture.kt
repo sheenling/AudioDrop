@@ -236,6 +236,7 @@ object PlaybackCapture {
                 return
             }
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             runCatching {
                 val current = am.getStreamVolume(AudioManager.STREAM_MUSIC)
                 if (current <= 0) {
@@ -243,21 +244,29 @@ object PlaybackCapture {
                     Log.i(TAG, "already silent, not taking over")
                     return
                 }
-                // Persist BEFORE muting: a kill between these two lines must still be recoverable.
-                val persisted = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                // Persist BEFORE muting (apply(): the in-memory value is immediate, and this can run
+                // on the main or audio thread where a commit() disk write is a jank/StrictMode risk;
+                // recover() still repairs a process killed before the async write lands).
+                prefs.edit()
                     .putBoolean(KEY_MUTED, true)
                     .putInt(KEY_SAVED, current)
-                    .commit()
-                if (!persisted) {
-                    Log.w(TAG, "could not persist saved volume; muting anyway")
-                }
-                savedVolume = current
+                    .apply()
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
-                muted = true
-                Log.i(TAG, "speaker muted (was $current)")
+                // Only claim the mute when the stream really reads 0. Some OEM ROMs clamp a
+                // third-party setStreamVolume(0) to their minimum non-zero index (or ignore it);
+                // claiming the mute anyway leaves restore() seeing a non-zero volume, so the old
+                // value would never come back and the saved state would look muting when it is not.
+                val now = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                if (now == 0) {
+                    savedVolume = current
+                    muted = true
+                    Log.i(TAG, "speaker muted (was $current)")
+                } else {
+                    prefs.edit().remove(KEY_MUTED).remove(KEY_SAVED).apply()
+                    Log.w(TAG, "mute did not take effect (volume $now, was $current)")
+                }
             }.onFailure {
-                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                    .remove(KEY_MUTED).remove(KEY_SAVED).apply()
+                prefs.edit().remove(KEY_MUTED).remove(KEY_SAVED).apply()
                 Log.w(TAG, "mute failed: ${it.javaClass.simpleName}: ${it.message}")
             }
         }

@@ -101,9 +101,20 @@ cannot carry — use Wi-Fi or USB tethering for v1 playback.
 
 ## macOS agent
 
-The macOS agent (`AudioDrop.app` from `AudioDrop-macos-x64.dmg` or built with
-`desktop/build-macos.sh`) reuses the same UI pages, Send format options,
-protocol and ports as the Windows agent below.
+The macOS agent (`AudioDrop.app` from `AudioDrop-macos-x64.dmg` 0.3.0, built
+2026-12-24 on macOS 15.8.1 x86_64, or built with `desktop/build-macos.sh`)
+reuses the same UI pages, Send format options, protocol and ports as the
+Windows agent below. On 0.3.0 the sidebar also has the always-visible
+**直连 / Direct** page and, after 设置 → 云端中继（AudioDrop Relay）is turned on,
+the **云端 / Cloud** page (invite import, connect, streams, listen mode and
+publish); their settings are stored as `cloud_*` / `direct_*` keys in the same
+`settings.ini`, and the cloud relay's OpenSSL 3.5.10 is linked into the app
+statically (no third-party dylibs). With the cloud switch off (the default) no
+cloud socket is opened and the LAN behaviour is unchanged. Use the cloud and
+Direct LAN steps further down in this document; on this Mac build those live
+flows were checked against the loopback TLS/TCP tests and the settings keys
+were checked across restarts, not against a real relay server or a second
+device.
 
 - **State** — `settings.ini` and `audiodrop.log` live in
   `~/Library/Application Support/AudioDrop/` (a signed `.app` bundle is not
