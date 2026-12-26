@@ -36,13 +36,6 @@ Tip: if the repo sits under a path with non-ASCII characters and links fail on
 mojibake paths, map the repo to a drive letter first
 (`subst X: <repo path>`) and build from there.
 
-Or run the helper script from the repo root, which locates Visual Studio, maps
-the tree to `Z:` and runs the same configure/build:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File desktop\build.ps1
-```
-
 ## Desktop agent (macOS, Intel x64 or Apple Silicon arm64)
 
 Prerequisites: **macOS 12.0+** (system-audio capture needs 13.0+), **Xcode
@@ -252,7 +245,6 @@ plus real host/guest DirectClient loopback sockets.
 | `desktop/vcpkg.json` | Windows vcpkg manifest pinning the desktop libraries (asio, spdlog, fmt, protobuf, wil, opus, soxr, imgui, openssl) |
 | `desktop/macos/vcpkg.json` | macOS vcpkg manifest (same libraries without `wil`; imgui adds `osx-binding`, `metal-binding`, `opengl3-binding`) |
 | `desktop/macos/bundle/` | macOS bundle licence/notice texts copied into `AudioDrop.app/Contents/Resources/`: `LICENSE.txt` (Apache-2.0), `NOTICE.txt` (project notice; matches repo `NOTICE`) and `THIRD-PARTY-NOTICES.txt` (Opus BSD-3, SoXR LGPL-2.1 + source/relinking statement, OpenSSL Apache-2.0 text, other static libraries) |
-| `desktop/build.ps1` | Windows helper: locates Visual Studio, maps the tree to `Z:` and runs CMake + Ninja |
 | `desktop/build-macos.sh` | macOS one-command build: vcpkg deps, CMake + Ninja build, `pcm_v2_test` + `relay_frame_test` + `relay_loopback_test` + `direct_loopback_test`, licence/notice resource check, ad-hoc signing, `dist/AudioDrop-macos-<arch>.dmg` |
 | `desktop/LICENSE.audio-share` | upstream audio-share licence (Apache-2.0) |
 | `desktop/installer/` | NSIS installer script + bundle payload (`README.txt`, `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt`) |

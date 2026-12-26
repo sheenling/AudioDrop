@@ -26,4 +26,7 @@ Desktop.ini
 .DS_Store
 ._*
 
+# --- local PowerShell helpers (dev only) ---
+*.ps1
+
 .idea/

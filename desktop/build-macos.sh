@@ -28,7 +28,7 @@ ROOT_DIR="$(cd "$DESKTOP_DIR/.." && pwd)"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "build-macos.sh must be run on macOS (this machine is $(uname -s))." >&2
-  echo "Windows can build the Windows agent (build.ps1); the macOS app is built on a Mac." >&2
+  echo "Windows can build the Windows agent (see docs/build.md); the macOS app is built on a Mac." >&2
   exit 1
 fi
 
