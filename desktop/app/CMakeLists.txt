@@ -34,10 +34,19 @@ protobuf_generate_cpp(RELAY_PROTO_SRCS RELAY_PROTO_HDRS ../../protos/relay.proto
 set(CORE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../core/src)
 
 if(APPLE)
+    # Bundle the macOS app icon and licence/notice texts into Contents/Resources;
+    # Info.plist points at the icon via CFBundleIconFile. The licence texts live
+    # under desktop/macos/bundle/ and are also shipped in the DMG.
+    set(AD_MACOS_BUNDLE_RESOURCES
+        AppIcon.icns
+        ../macos/bundle/LICENSE.txt
+        ../macos/bundle/NOTICE.txt
+        ../macos/bundle/THIRD-PARTY-NOTICES.txt
+    )
     add_executable(audiodrop MACOSX_BUNDLE
         src/main.cpp
         src/macos_shell.mm
-        AppIcon.icns
+        ${AD_MACOS_BUNDLE_RESOURCES}
         ${CORE_DIR}/audio_manager.cpp
         ${CORE_DIR}/network_manager.cpp
         ${CORE_DIR}/render_manager.cpp
@@ -56,8 +65,7 @@ if(APPLE)
     # Our own Objective-C++ (AppKit / ScreenCaptureKit / AUHAL) is ARC-managed. The imgui
     # backends come from the vcpkg imgui port (osx-binding + metal-binding) which compiles them
     # with its own flags.
-    # Bundle the macOS app icon into Contents/Resources; Info.plist points at it via CFBundleIconFile.
-    set_source_files_properties(AppIcon.icns PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
+    set_source_files_properties(${AD_MACOS_BUNDLE_RESOURCES} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
     set_source_files_properties(
         src/macos_shell.mm
         ${CORE_DIR}/macos/audio_manager_impl.mm

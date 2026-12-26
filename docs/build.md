@@ -75,7 +75,12 @@ The script:
    conditionally with `find_library`, so a macOS 12 SDK still builds the
    microphone-only capture path. If any test binary is missing (under
    `$BUILD_DIR` or `$BUILD_DIR/Release`), the script stops instead of packaging
-   untested code; a test failure also aborts before signing/packaging.
+   untested code; a test failure also aborts before signing/packaging. The
+   bundle's `Contents/Resources/` receives `AppIcon.icns` plus `LICENSE.txt`,
+   `NOTICE.txt` and the macOS-specific `THIRD-PARTY-NOTICES.txt` from
+   `desktop/macos/bundle/` (CMake `MACOSX_PACKAGE_LOCATION "Resources"`);
+   the script refuses to sign/package if any of the three is missing or differs
+   from the source file.
 4. Normalizes the bundle permissions (directories 755, files 644,
    `Contents/MacOS/*` 755), ad-hoc signs it (`codesign --force --deep --sign -`)
    and checks the result: `plutil -lint` on `Contents/Info.plist`,
@@ -114,12 +119,14 @@ there, copying only the finished DMG back to `dist/`.
 
 Output: `dist/AudioDrop-macos-x64.dmg` on an Intel Mac or
 `dist/AudioDrop-macos-arm64.dmg` on an Apple Silicon Mac. Only the x64 DMG is
-built by the current release flow (0.3.0 rebuilt 2026-12-24 on macOS 15.8.1
-x86_64: 5,724,855 B, bundle 4 files, `AudioDrop` 13,172,896 B with OpenSSL
-3.5.10 static, all four tests passing); build `arm64` on an arm64 Mac with the
-same script (the x64 package runs on Apple Silicon through Rosetta 2; Apple has
-said macOS 26 is the last Intel Mac release and Rosetta 2 runs through macOS 27,
-so an arm64 build is the long-term option for Apple Silicon).
+built by the current release flow (0.3.0 built 2026-12-24 and repacked
+2026-12-26 on macOS 15.8.1 x86_64: 5,745,701 B, bundle 7 files including
+`Contents/Resources/{LICENSE.txt,NOTICE.txt,THIRD-PARTY-NOTICES.txt}`,
+`AudioDrop` 13,172,896 B with OpenSSL 3.5.10 static, all four tests passing);
+build `arm64` on an arm64 Mac with the same script (the x64 package runs on
+Apple Silicon through Rosetta 2; Apple has said macOS 26 is the last Intel Mac
+release and Rosetta 2 runs through macOS 27, so an arm64 build is the long-term
+option for Apple Silicon).
 
 ## Windows installer (NSIS)
 
@@ -229,8 +236,9 @@ checkout, or `$AUDIODROP_WORK_DIR/build/<test>` on a shared folder).
 `pcm_v2_test` is optional and not installed; it covers the PCM v2 header and
 framing, dither, adaptive drift, Opus round-trip and the uplink jitter buffer.
 The Android JVM tests cover the frame codec, jitter buffer, DSP helpers,
-Ktor datagram addressing, the cloud relay helpers and the Direct LAN protocol
-policy.
+Ktor datagram addressing, the cloud relay helpers (invite/SAN/certs, protocol
+policy, mixer), the shared peer helpers, and the Direct LAN protocol policy
+plus real host/guest DirectClient loopback sockets.
 
 ## Repo layout
 
@@ -243,8 +251,9 @@ policy.
 | `desktop/tests/` | optional C++ unit tests (`pcm_v2_test`, `relay_frame_test`, `relay_loopback_test`, `direct_loopback_test`; not installed; built on Windows and macOS) |
 | `desktop/vcpkg.json` | Windows vcpkg manifest pinning the desktop libraries (asio, spdlog, fmt, protobuf, wil, opus, soxr, imgui, openssl) |
 | `desktop/macos/vcpkg.json` | macOS vcpkg manifest (same libraries without `wil`; imgui adds `osx-binding`, `metal-binding`, `opengl3-binding`) |
+| `desktop/macos/bundle/` | macOS bundle licence/notice texts copied into `AudioDrop.app/Contents/Resources/`: `LICENSE.txt` (Apache-2.0), `NOTICE.txt` (project notice; matches repo `NOTICE`) and `THIRD-PARTY-NOTICES.txt` (Opus BSD-3, SoXR LGPL-2.1 + source/relinking statement, OpenSSL Apache-2.0 text, other static libraries) |
 | `desktop/build.ps1` | Windows helper: locates Visual Studio, maps the tree to `Z:` and runs CMake + Ninja |
-| `desktop/build-macos.sh` | macOS one-command build: vcpkg deps, CMake + Ninja build, `pcm_v2_test` + `relay_frame_test` + `relay_loopback_test` + `direct_loopback_test`, ad-hoc signing, `dist/AudioDrop-macos-<arch>.dmg` |
+| `desktop/build-macos.sh` | macOS one-command build: vcpkg deps, CMake + Ninja build, `pcm_v2_test` + `relay_frame_test` + `relay_loopback_test` + `direct_loopback_test`, licence/notice resource check, ad-hoc signing, `dist/AudioDrop-macos-<arch>.dmg` |
 | `desktop/LICENSE.audio-share` | upstream audio-share licence (Apache-2.0) |
 | `desktop/installer/` | NSIS installer script + bundle payload (`README.txt`, `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt`) |
 | `tools/` | protocol smoke clients and helper scripts (`smoke_client_v2.py`, `smoke_client.py`, `uplink_client_v2.py`, …) |

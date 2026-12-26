@@ -16,24 +16,30 @@ Design references (no code copied):
   privilege/injection channel selection.
 
 Desktop third-party libraries (built with vcpkg, linked statically into
-audiodrop.exe):
+the Windows audiodrop.exe and the macOS AudioDrop.app):
 
 * Opus 1.6.1 (https://github.com/xiph/opus), BSD-3-Clause — Opus codec.
 * SoX Resampler Library 0.1.3 (https://github.com/chirlu/soxr),
   LGPL-2.1-or-later — rate conversion and closed-loop drift correction.
-  Source and relinking details: desktop/installer/bundle/THIRD-PARTY-NOTICES.txt.
+  Source and relinking details: desktop/installer/bundle/THIRD-PARTY-NOTICES.txt
+  (Windows) and desktop/macos/bundle/THIRD-PARTY-NOTICES.txt (macOS).
 * Asio 1.38.2 — Boost Software License 1.0
 * protobuf 7.36.2 / libprotobuf 36.2.0 — BSD-3-Clause
 * spdlog 1.17.0 — MIT
 * fmt 12.2.1 — MIT
-* WIL 1.0.260126.7 — MIT
+* WIL 1.0.260126.7 — MIT (Windows only)
 * Dear ImGui 1.93.1 — MIT
 * abseil-cpp 20260107.1 — Apache-2.0
 * utf8-range 7.36.2 — MIT
+* OpenSSL 3.5.10 (https://www.openssl.org/) — Apache-2.0 — TLS for the
+  optional cloud relay (linked statically on Windows and macOS).
 
 The Windows installer and portable bundle ship LICENSE.txt and
 THIRD-PARTY-NOTICES.txt (full Opus BSD-3 text, the libsoxr copyright notice,
-the LGPL-2.1 text and a source/relinking statement).
+the LGPL-2.1 text and a source/relinking statement, plus the OpenSSL notice
+and Apache-2.0 text). The macOS DMG's AudioDrop.app carries LICENSE.txt,
+NOTICE.txt (this notice) and THIRD-PARTY-NOTICES.txt in Contents/Resources/
+with the same licence texts and the macOS source/relinking details.
 
 Runtime dependencies (Android):
 

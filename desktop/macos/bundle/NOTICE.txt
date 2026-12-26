@@ -1,0 +1,59 @@
+AudioDrop
+Copyright 2026 the AudioDrop authors
+
+AudioDrop is derived from audio-share (https://github.com/mkckr0/audio-share),
+licensed under the Apache License, Version 2.0. The desktop capture/transport
+core and the Android app's UI, networking, playback and settings code are based
+on audio-share. The full licence text is in LICENSE; a copy of the upstream
+licence is kept in desktop/LICENSE.audio-share.
+
+Design references (no code copied):
+
+* VirtuMic (https://gitlab.com/IndiDevs/VirtuMic, GitHub mirror
+  https://github.com/IndiTheo/VirtuMic), MIT — wireless-ADB pairing flow and
+  shell-identity injection.
+* Shellom (https://github.com/IndiTheo/Shellom), MIT —
+  privilege/injection channel selection.
+
+Desktop third-party libraries (built with vcpkg, linked statically into
+the Windows audiodrop.exe and the macOS AudioDrop.app):
+
+* Opus 1.6.1 (https://github.com/xiph/opus), BSD-3-Clause — Opus codec.
+* SoX Resampler Library 0.1.3 (https://github.com/chirlu/soxr),
+  LGPL-2.1-or-later — rate conversion and closed-loop drift correction.
+  Source and relinking details: desktop/installer/bundle/THIRD-PARTY-NOTICES.txt
+  (Windows) and desktop/macos/bundle/THIRD-PARTY-NOTICES.txt (macOS).
+* Asio 1.38.2 — Boost Software License 1.0
+* protobuf 7.36.2 / libprotobuf 36.2.0 — BSD-3-Clause
+* spdlog 1.17.0 — MIT
+* fmt 12.2.1 — MIT
+* WIL 1.0.260126.7 — MIT (Windows only)
+* Dear ImGui 1.93.1 — MIT
+* abseil-cpp 20260107.1 — Apache-2.0
+* utf8-range 7.36.2 — MIT
+* OpenSSL 3.5.10 (https://www.openssl.org/) — Apache-2.0 — TLS for the
+  optional cloud relay (linked statically on Windows and macOS).
+
+The Windows installer and portable bundle ship LICENSE.txt and
+THIRD-PARTY-NOTICES.txt (full Opus BSD-3 text, the libsoxr copyright notice,
+the LGPL-2.1 text and a source/relinking statement, plus the OpenSSL notice
+and Apache-2.0 text). The macOS DMG's AudioDrop.app carries LICENSE.txt,
+NOTICE.txt (this notice) and THIRD-PARTY-NOTICES.txt in Contents/Resources/
+with the same licence texts and the macOS source/relinking details.
+
+Runtime dependencies (Android):
+
+* Opus 1.6.1 (BSD-3-Clause) bundled in libaudiodrop_opus.so.
+* HiddenApiBypass 6.1 (https://github.com/LSPosed/AndroidHiddenApiBypass),
+  Apache-2.0 — non-SDK interface exemption for audio-policy injection.
+* Shizuku API (https://github.com/RikkaApps/Shizuku-API), MIT — optional shell
+  identity.
+* Kadb (https://github.com/flyfishxu/Kadb), Apache-2.0 — wireless ADB pairing.
+* Conscrypt (https://conscrypt.org/), Apache-2.0 — TLS for ADB pairing.
+
+Android runtime libraries from Google Maven / Maven Central: AndroidX, Jetpack
+Compose and Media3 (Apache-2.0), the Kotlin standard library and coroutines
+(Apache-2.0), Ktor (Apache-2.0), and protobuf-kotlin-lite (BSD-3-Clause). See
+those projects for the full notices. Each APK carries
+assets/third_party_licenses.txt (also shown in the app under Settings → About
+→ Licences).

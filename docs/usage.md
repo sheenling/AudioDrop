@@ -23,8 +23,9 @@ brings the existing window back, even from the tray.
 | 发送 / Send | pick the source — 电脑输出 · 系统声音 (WASAPI loopback of what the PC plays) or 电脑输入 · 麦克风 (a real recording device) — and the stream format: protocol (PCM v2 / PCM v1 legacy), codec (PCM / Opus), PCM bit depth and frame length |
 | 链路 / Link | bind address (choose an adapter, `127.0.0.1` for local/adb reverse, or `0.0.0.0` for all) and port (default `42730`) |
 | 接收 / Receive | which output device plays the phone's audio; the two uplink lanes (本机麦克风 / 本机外放) are independent and are started from the phone |
-| 设置 / Settings | launch behaviour, log level, language, log folder, About |
+| 设置 / Settings | launch behaviour, log level, language, log folder, About, and the optional 云端中继（AudioDrop Relay）switch |
 | 直连 / Direct | Direct LAN (ADP/1), no server: host or join another endpoint on the same network with an address, port and 6-digit pairing code; play the peer's audio and publish the Send-page capture (version 0.3.0) |
+| 云端 / Cloud | optional AudioDrop Relay, shown when 设置 → 云端中继 is on: paste/import the invite, connect, pick room streams and listen mode, and publish the Send-page capture |
 
 Format details on 发送: **protocol** is `PCM v2` (default) or `PCM v1` legacy
 (`settings.ini` `proto_version=2|1`) and applies on the next connection.
@@ -74,6 +75,7 @@ stopping a lane on the phone does not affect the PC → phone stream.
 | 关闭窗口时最小化到托盘 | the X button parks the app in the tray and keeps streaming; turn it off if X should quit |
 | 日志级别 | `trace`, `debug`, `info`, `warn`, `error` |
 | 语言 | 简体中文 / English |
+| 云端中继（AudioDrop Relay） | master switch for the optional cloud relay (off by default); when on, a 云端 / Cloud page appears in the sidebar |
 | 打开日志文件夹 | opens the folder that contains `audiodrop.log`; the full path is shown below the button |
 | 关于 | version and the GitHub releases button |
 
@@ -102,7 +104,9 @@ cannot carry — use Wi-Fi or USB tethering for v1 playback.
 ## macOS agent
 
 The macOS agent (`AudioDrop.app` from `AudioDrop-macos-x64.dmg` 0.3.0, built
-2026-12-24 on macOS 15.8.1 x86_64, or built with `desktop/build-macos.sh`)
+2026-12-24 and repacked 2026-12-26 with bundled licence/notice files on macOS
+15.8.1 x86_64, or built with `desktop/build-macos.sh`; `Contents/Resources/`
+ships `LICENSE.txt`, `NOTICE.txt` and a macOS `THIRD-PARTY-NOTICES.txt`)
 reuses the same UI pages, Send format options, protocol and ports as the
 Windows agent below. On 0.3.0 the sidebar also has the always-visible
 **直连 / Direct** page and, after 设置 → 云端中继（AudioDrop Relay）is turned on,
@@ -165,7 +169,9 @@ device.
 
 ## Android app
 
-Five tabs: **首页**, **注入**, **声音**, **直连**, **设置**.
+Five tabs: **首页**, **注入**, **声音**, **直连**, **设置**. Turning on
+**设置 → 云端中继** adds the **云端 / 房间** (Cloud / Room) entry under
+设置 (see Cloud relay below).
 
 ### 首页 / Home
 
@@ -205,14 +211,17 @@ cloud relay.
   start) and this device's local IPv4 addresses (including `169.254.x.x` for a
   direct Ethernet cable); give the other device one address, the port and the
   code. One guest is accepted at a time; the host keeps listening after a guest
-  leaves and refuses extra connections without disturbing the active one.
+  leaves and refuses extra connections without disturbing the active one. On
+  Android the default port 42740 lies inside the system's ephemeral port range,
+  so a momentarily busy bind is retried for up to 5 seconds; if it still fails,
+  wait a moment and retry or choose another port.
 - **加入主机 / Join a host** — enter the host address, port and 6-digit code,
   then **连接 / Connect**. There is one attempt and no automatic reconnect: if
   it fails, check the values and retry.
 - **Status** — state, last error, peer device, RTT, session id, rx/tx bytes and
   media frames, the received stream's label/source/channels/frame/bitrate and
   the local jitter/PLC/late/drop counters while listening.
-- **Publish** — 关闭 / 麦克风 / 设备音频 (Off / Microphone / Device audio) sends
+- **Publish** — 关闭 / 麦克风 / 本机外放 (Off / Microphone / Device audio) sends
   this phone's audio to the peer; device audio needs Android 10+, the
   microphone permission and screen-capture consent, exactly as for the cloud
   relay. Publishing is enabled while a peer is connected.
@@ -275,6 +284,7 @@ on 设置.
 | Group | Items |
 |---|---|
 | 播放与连接 | 断线自动重连, Wi-Fi 高性能锁 (keeps Wi-Fi low-latency, costs battery), 低延迟模式 (direct hardware buffer, falls back when unsupported; off = system mixer), 注入重采样 |
+| 云端中继 | master switch (off by default); when on, 云端 / 房间 (Cloud / Room) opens invite import, connection, room streams and publishing |
 | 本机音频能力 | one row; opens a dialog with the phone's native rate, frames per buffer, burst, output channels, output device and low-latency support |
 | 注入 | 打开无线调试页面, 清除已保存的配对密钥 (after a failed pairing or a new wireless-debugging session) |
 | 后台运行 | 请求忽略电池优化 / 电池优化设置 — needed for long sessions on aggressive ROMs; the 悬浮球 row turns on the floating ball (overlay permission). Its panel has connect, inject, the three receive modes, volume/gain, the three send lanes and start/stop |
@@ -306,6 +316,11 @@ started from the app itself, so the ball asks you to open AudioDrop for
 - **悬浮球** — the overlay permission is granted on the system screen when the
   switch under 设置 → 后台运行 is turned on.
 - **忽略电池优化** — optional, from 设置 → 后台运行.
+- **修改音频设置 (MODIFY_AUDIO_SETTINGS)** — install-time only. Lets 本机外放
+  capture (LAN uplink and cloud/Direct device-audio publishing) mute the media
+  stream while it records, since playback capture takes the mix before volume
+  is applied, and restore the previous volume afterwards; if a ROM refuses the
+  mute, playback simply stays audible.
 - **Installed-app list (QUERY_ALL_PACKAGES)** — lists launcher apps and all
   recorders for the 跟随应用 picker, and the apps scanned by 外放捕获支持.
 - No location, contacts or storage permission is requested.
@@ -354,8 +369,8 @@ default and changes nothing while disabled.
 2. Desktop: Settings → Cloud relay → turn **Cloud relay** on, open the Cloud
    page, paste the `AD1.…` invite code, press Import — compare the CA SHA-256
    fingerprint with the server administrator — then Connect.
-   Android: 设置 → 云端 / Settings → Cloud relay → enable the master switch,
-   open Cloud / Room, paste the invite, Import, Connect.
+   Android: 设置 → 云端中继 / Settings → Cloud relay → enable the master
+   switch, open 云端 / 房间 (Cloud / Room), paste the invite, Import, Connect.
 3. Room streams appear with their label and publisher; tick the streams to
    subscribe. Listen mode selects one stream, a mix of all subscribed streams,
    or server-side sources only (`tone` / `wav48` / `exec`). Cloud audio plays
@@ -392,7 +407,7 @@ always available, and the PC-hosted LAN mode and cloud relay are unchanged.
    Publish local capture to the peer** and run the Send-page capture with codec
    Opus (the checkbox switches the codec to Opus and notes that Stop → Start is
    needed; turning publish on does not start capture by itself, use Start/Stop
-   on the Status page); Android — **关闭 / 麦克风 / 设备音频** in the Publish card
+   on the Status page); Android — **关闭 / 麦克风 / 本机外放** in the Publish card
    (the usual microphone / screen-capture permissions apply).
 4. Received audio plays automatically on both sides; Android can additionally
    send it to the injection path with the injection switch (it needs injection

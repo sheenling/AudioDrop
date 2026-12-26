@@ -4,9 +4,10 @@
 > VMware 虚拟机）。0.3.0 新增两项可选/附加传输：**AudioDrop Relay 云端中继**（`cloud_relay` 默认关）与始终可用的
 > **Direct LAN / ADP/1 直连**（默认 TCP 42740）；既有 42730–42732 局域网协议与默认行为不变。macOS 端经 vcpkg 静态链接
 > OpenSSL 3.5.10，新增「直连 / Direct」与「云端 / Cloud」页面及对应 `cloud_*` / `direct_*` 设置键。
-> 产物：`dist/AudioDrop-macos-x64.dmg`（**5,724,855 字节**，SHA-256
-> **`bd2fec1de7f9a0dab409769ce07ed40dd152287a4d181074bc0673f307f1abb2`**；含 `AudioDrop.app` 与 Applications 快捷方式，
-> 内置 13,172,896 字节的 `Contents/MacOS/AudioDrop` 和 `Contents/Resources/AppIcon.icns`），ad-hoc 签名、未公证，
+> 产物：`dist/AudioDrop-macos-x64.dmg`（**5,745,701 字节**，SHA-256
+> **`8af378d0bcaa8c767e46dd7b24153b7b9cf356e8ac9a59eefee84ed00beea9ca`**；含 `AudioDrop.app` 与 Applications 快捷方式，
+> 内置 13,172,896 字节的 `Contents/MacOS/AudioDrop`、`Contents/Resources/AppIcon.icns` 与
+> `LICENSE.txt` / `NOTICE.txt` / `THIRD-PARTY-NOTICES.txt`），ad-hoc 签名、未公证，
 > 最低 macOS 12.0，依赖库同样按 12.0 构建。
 > **部署目标为 macOS 12.0 及以上；运行时只在 macOS 15.8.1 上实测过**（macOS 12–14 与 26+ 未实跑，依据见 2.4）。
 > 构建命令仍是 `desktop/build-macos.sh`（自动安装含 openssl 的 vcpkg 依赖、构建、跑 `pcm_v2_test` / `relay_frame_test` /
@@ -19,7 +20,12 @@
 > Metal。VM 里 TCC 权限弹窗无法自动点击，真实权限授予路径需人工点“允许”。
 > 0.2.1 的历史记录仍保留在第 4.2 节（其 DMG 2,945,627 字节、SHA-256
 > `6b4400083412cde8911e827831a7aec14ce768db952d29cc72891d6528195723` 备份在 `tmp/prev-dist-0.2.1/AudioDrop-macos-x64.dmg`，
-> 不再是 `dist/` 的当前文件）。本次只重建 macOS 产物；Windows/Android/Go 服务端保持 2026-12-23 的 0.3.0 产物不变。
+> 不再是 `dist/` 的当前文件）。2026-12-24 的这次重建只涉及 macOS 产物；随后的 2026-12-25 第四轮全检
+> 只重建了两个 Android APK（真机问题修复），Windows 与 Go 服务端仍是 2026-12-23 的 0.3.0 产物，未再变动。
+> **2026-12-26 再次只重新打包 macOS DMG**：把 Apache-2.0 `LICENSE.txt`、仓库 `NOTICE`（`NOTICE.txt`）和 macOS 专用
+> `THIRD-PARTY-NOTICES.txt` 放进 `AudioDrop.app/Contents/Resources/` 并重签（可执行文件代码不变，仅签名槽位随资源变化），
+> 其余 5 个发布文件仍逐字节不变；2026-12-24 的 4 文件旧 DMG（5,724,855 字节）备份在
+> `tmp/prev-dist-0.3.0-macos-4files/AudioDrop-macos-x64.dmg`。
 > 2026-12-21/22 的 0.2.1 审计修复（Apple 分支、图标、菜单、TCC、实时线程、生命周期与打包）全部保留在 0.3.0 中。
 
 ## 1. 目标
@@ -28,8 +34,9 @@
   （上行两路），复用同一套协议（PCM v2 / Opus / v1 回退）与 `desktop/core` 里的传输、抖动缓冲、Opus、pcm_v2 framer。
 - 0.3.0 起桌面端还可通过**云端中继**（可选、TLS + 私有 CA，默认关）或 **Direct LAN（ADP/1，纯 TCP 配对）**与手机或另一台电脑互连；
   默认局域网 42730–42732 行为与手机端 LAN 协议完全未变。
-- 对 Android APK **零改动**（相对 0.3.0 统一版本）：默认局域网仍连同一个 TCP/UDP 端口组（`port`、`port+1`、`port+2`），
+- macOS 移植对 Android 端协议**零改动**：默认局域网仍连同一个 TCP/UDP 端口组（`port`、`port+1`、`port+2`），
   握手、`cmd_get_format_v2`、`cmd_uplink_start` 等完全一致；Android 端的 Cloud/Direct 是其 0.3.0 已有功能。
+  2026-12-25 重建的 Android APK 只包含真机测试发现问题的修复，与 macOS 端口无关。
 - 版本：桌面 `0.3.0`（与 Windows/Android 统一），`Info.plist` 最低系统 **macOS 12.0**（Monterey），二进制 `LC_BUILD_VERSION minos 12.0`；`build-macos.sh` 按主机架构出包（Intel 为 `x64`，Apple Silicon 为 `arm64`）。本次在 Intel Mac 上只构建了 `x64` 包，`arm64` 包需在 Apple Silicon Mac 上执行同一脚本。最低系统 12.0 的可行性依据见 2.4。
 - 支持范围：**部署目标 macOS 12.0 及以上**（覆盖 macOS 12–15 与 26 及后续版本）；**本机只在 macOS 15.8.1 上实跑过**，macOS 12–14、26+ 未实跑，兼容性分析见 2.4。
 
@@ -237,8 +244,13 @@ chmod +x build-macos.sh
    （OpenSSL 3.5.10 编译较久；可先把 `openssl-openssl-openssl-3.5.10.tar.gz` 放到 `~/vcpkg/downloads/` 避免下载失败）。
 3. CMake 配置并编译 `AudioDrop.app` + `pcm_v2_test` / `relay_frame_test` / `relay_loopback_test` / `direct_loopback_test`
    （`CMAKE_OSX_DEPLOYMENT_TARGET=12.0`；ScreenCaptureKit 用 `find_library` 条件链接，找不到时构建仅麦克风版本；OpenSSL 静态链接）。
+   `APPLE` 分支把 `AppIcon.icns` 与 `desktop/macos/bundle/` 下的 `LICENSE.txt` / `NOTICE.txt` / `THIRD-PARTY-NOTICES.txt`
+   一并列为 `MACOSX_PACKAGE_LOCATION "Resources"`，因此全部拷进 `AudioDrop.app/Contents/Resources/`（CMake 的
+   `COPY_OSX_CONTENT` 步）；licence/notice 源文件由 `python3 tmp/build_macos_licenses.py` 生成并入库到 `desktop/macos/bundle/`。
 4. 依次运行四项测试：`pcm_v2_test`、`relay_frame_test`、`relay_loopback_test`、`direct_loopback_test`。脚本先找 `$BUILD_DIR/<test>`
    （兼容多配置生成器的 `$BUILD_DIR/Release/<test>`），**任一测试二进制找不到就报错退出、拒绝打包未测试的代码**；测试失败也会中止。
+   随后逐个检查 `Contents/Resources/{LICENSE.txt,NOTICE.txt,THIRD-PARTY-NOTICES.txt}` 存在、非空且与
+   `desktop/macos/bundle/` 源文件逐字节一致，缺失或被改动的构建直接拒绝签名/打包。
 5. 规范化 bundle 权限（目录 755、普通文件 644、`Contents/MacOS/*` 755）后再
    `codesign --force --deep --sign - --timestamp=none AudioDrop.app`（ad-hoc）——避免共享目录同步或 umask 带来的
    可执行位/权限差异进入签名包。随后做**产物自检**：`plutil -lint Contents/Info.plist`、
@@ -247,8 +259,17 @@ chmod +x build-macos.sh
    刷新 mtime（让 Finder/IconServices 重新读取新图标，见 2.2），`hdiutil create -format UDZO`，`hdiutil verify`，复制到
    `dist/AudioDrop-macos-<x64|arm64>.dmg` 并打印 SHA-256。
 
-最终 0.3.0 bundle 只有 4 个文件：`Contents/Info.plist`、`Contents/Resources/AppIcon.icns`、`Contents/MacOS/AudioDrop`（13,172,896 字节）
-和 `Contents/_CodeSignature/CodeResources`，没有 Qt/第三方动态库、PNG 或 iconset 残留；OpenSSL 以静态库链入主二进制。
+最终 0.3.0 bundle（2026-12-26）共 7 个文件：`Contents/Info.plist`（2,041 B）、`Contents/Resources/AppIcon.icns`
+（105,980 B，SHA-256 `9ac522adca5248ed761041625112b7341842c2d149305a415bd59db9aa77e563`）、
+`Contents/Resources/LICENSE.txt`（11,324 B，SHA-256 `50e6751797c50dedd75ef1b8a0d9e42f5f8472e9fbce91f34718e9f97b0c780a`，
+与 Windows 安装包同一份 Apache-2.0 全文）、`Contents/Resources/NOTICE.txt`（2,940 B，SHA-256
+`4dd89563c03a6781c1dea888f3a677f6df728e7aae77b3bb03ac2371d8a61b46`，与 `github-repo/NOTICE` 逐字节一致）、
+`Contents/Resources/THIRD-PARTY-NOTICES.txt`（42,254 B，SHA-256
+`8aaf32ccde928f15b92d13d7b6d512d8154526204afeedc8c112996d2b289f9d`，macOS 专用：Opus 1.6.1 BSD-3、SoXR 0.1.3
+LGPL-2.1-or-later 全文与指向 `desktop/macos/vcpkg.json`/`desktop/build-macos.sh`/`AudioDrop.app` 的源码与重链接说明、
+OpenSSL 3.5.10 Apache-2.0 全文及许可、asio/protobuf/spdlog/fmt/ImGui/abseil/utf8-range 列表，不含 Windows 的 WIL 或
+`audiodrop.exe` 表述）、`Contents/MacOS/AudioDrop`（13,172,896 B）和 `Contents/_CodeSignature/CodeResources`（3,152 B）；
+没有 Qt/第三方动态库、README、PNG 或 iconset 残留；OpenSSL 以静态库链入主二进制。
 
 共享目录（VMware `vmhgfs`，不支持符号链接且 clang 直接读源码会报 `source file is not valid UTF-8`）：
 脚本用 `ln -s` 探测，失败时把 `desktop/app`、`desktop/core`、`desktop/tests`、`desktop/macos`、`protos` 同步到本机
@@ -263,38 +284,54 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
 
 ## 4. 实测结果与人工检查表（Mac）
 
-### 4.1 0.3.0 重建实测（2026-12-24，Intel x86_64，macOS 15.8.1 VMware 虚拟机）
+### 4.1 0.3.0 重建实测（2026-12-24 构建/实跑，2026-12-26 加 licence/notice 重打包，Intel x86_64，macOS 15.8.1 VMware 虚拟机）
 
 - **构建**：`PATH="$HOME/macbuild-tools/bin:$PATH" VCPKG_ROOT="$HOME/vcpkg" VCPKG_FORCE_SYSTEM_BINARIES=1 ./desktop/build-macos.sh`
-  全流程 `EXIT=0`（共享目录自动同步到 `~/audiodrop-build/src`，在 `~/audiodrop-build/build` 构建，只把 DMG 复制回 `dist/`）。
+  两次全流程均 `EXIT=0`（共享目录自动同步到 `~/audiodrop-build/src`，在 `~/audiodrop-build/build` 构建，只把 DMG 复制回 `dist/`）。
   0.3.0 的共享代码首次在 clang/libc++ 下编译，只需修一处：`desktop/tests/relay_loopback_test.cpp` 的 POSIX 分支缺少
   `#include <fcntl.h>`（`fcntl`/`F_GETFL`/`F_SETFL`/`O_NONBLOCK`），已在非 Windows 分支补上；其余共享源码、CMake 与 vcpkg 清单一次通过。
   vcpkg 安装 `x64-osx` 依赖（含 OpenSSL 3.5.10，静态库全部按 `minos 12.0` 构建），首次编译 OpenSSL 耗时较长。
-- **单测（`build-macos.sh` 内实际运行）**：
+  2026-12-26 的第二次构建只新增三份 bundle licence/notice 资源（`desktop/macos/bundle/` → `Contents/Resources/`，由
+  `python3 tmp/build_macos_licenses.py` 生成），重新跑完四项测试、自检、ad-hoc 重签与 DMG 打包（日志
+  `~/audiodrop-build/licenses-build.log`）；代码与依赖未变。
+- **单测（两次 `build-macos.sh` 内均实际运行）**：
   - `pcm_v2_test: all passed`
   - `relay_frame_test: all passed (411 checks)`
   - `relay_loopback_test: all passed (70 checks)`（含真实 127.0.0.1 TLS loopback 与 POSIX socket 分支）
   - `direct_loopback_test: all passed (889 checks)`（真实 127.0.0.1 host/guest socket、错误配对码 / 忙碌 / 心跳 / 超时 / 双向发布 / 取消，含 10 s AUTH_TIMEOUT 用例）
-- **包 / 签名 / 元数据（最终 DMG 与挂载后的 `AudioDrop.app`）**：
-  - DMG `dist/AudioDrop-macos-x64.dmg`：**5,724,855 字节**，SHA-256
-    `bd2fec1de7f9a0dab409769ce07ed40dd152287a4d181074bc0673f307f1abb2`；`hdiutil verify` 输出
+- **包 / 签名 / 元数据（2026-12-26 最终 DMG 与挂载后的 `AudioDrop.app`）**：
+  - DMG `dist/AudioDrop-macos-x64.dmg`：**5,745,701 字节**，SHA-256
+    `8af378d0bcaa8c767e46dd7b24153b7b9cf356e8ac9a59eefee84ed00beea9ca`；`hdiutil verify` 输出
     `checksum ... is VALID`；只读挂载包含 `AudioDrop.app` 与 `Applications -> /Applications`。
-  - bundle 仅 4 个文件（`Info.plist`、`AppIcon.icns`、`AudioDrop`、`CodeResources`），目录 755 / 文件 644 / 可执行文件 755，
-    无 xattr、无 `._*` / `.DS_Store` / iconset / PNG 残留；发布二进制中无测试钩子字符串（`AUDIODROP_TEST*`、`AUDIODROP_GL_SNAPSHOT` 均不存在）。
+    2026-12-24 的 4 文件旧 DMG（5,724,855 字节，SHA-256 `bd2fec1d…1abb2`）已备份到
+    `tmp/prev-dist-0.3.0-macos-4files/AudioDrop-macos-x64.dmg`。
+  - bundle 共 **7 个文件**：`Contents/Info.plist`、`Contents/Resources/AppIcon.icns`、`Contents/Resources/LICENSE.txt`、
+    `Contents/Resources/NOTICE.txt`、`Contents/Resources/THIRD-PARTY-NOTICES.txt`、`Contents/MacOS/AudioDrop`、
+    `Contents/_CodeSignature/CodeResources`；目录 755 / 文件 644 / 可执行文件 755，无 xattr、无 `._*` / `.DS_Store` /
+    iconset / PNG 残留；发布二进制中无测试钩子字符串（`AUDIODROP_TEST*`、`AUDIODROP_GL_SNAPSHOT` 均不存在）。
+  - licence/notice 资源与源文件逐字节一致：`LICENSE.txt` 11,324 B（SHA-256
+    `50e6751797c50dedd75ef1b8a0d9e42f5f8472e9fbce91f34718e9f97b0c780a`，与 `desktop/installer/bundle/LICENSE.txt` 相同）、
+    `NOTICE.txt` 2,940 B（SHA-256 `4dd89563c03a6781c1dea888f3a677f6df728e7aae77b3bb03ac2371d8a61b46`，与
+    `github-repo/NOTICE` 相同）、`THIRD-PARTY-NOTICES.txt` 42,254 B（SHA-256
+    `8aaf32ccde928f15b92d13d7b6d512d8154526204afeedc8c112996d2b289f9d`，macOS 专用文本）；文件可读且权限 644。
   - `Info.plist`（`plutil -lint` OK）：`CFBundleShortVersionString=0.3.0`、`CFBundleVersion=0.3.0`、
     `CFBundleIdentifier=io.github.sheenling.AudioDrop`、`CFBundleIconFile=AppIcon`、`LSMinimumSystemVersion=12.0`、
     `NSHighResolutionCapable=true`，四项权限用途说明（麦克风 / 屏幕录制 / 系统音频录制 / 本地网络）齐全。
-  - 可执行文件 `AudioDrop`：**13,172,896 字节**，SHA-256 `29109e35093d3720e0577751c92b5ace9086951d01ce52f2b20f326ecd26ddea`；
+  - 可执行文件 `AudioDrop`：**13,172,896 字节**，SHA-256 `1aadaf42e250a025361f1746f6575524195a723d7307c8cf8a0be09e7efdeaf0`；
     `file` 为 `Mach-O 64-bit executable x86_64`；`LC_BUILD_VERSION minos 12.0`、`sdk 15.5`；`otool -L` 共 19 项，全部为
     `/System/Library/...` 或 `/usr/lib/...` 系统库，没有 `/usr/local`、`/opt/homebrew` 或第三方动态库；`strings` 含
-    `OpenSSL 3.5.10 1 Dec 2026`，`nm` 可见 `_SSL_CTX_new`（OpenSSL 已静态链入）。
+    `OpenSSL 3.5.10 1 Dec 2026`。与 2026-12-24 构建相比仅 31 字节不同（偏移 13052795–13052826，位于 `LC_CODE_SIGNATURE`
+    签名区；Mach-O UUID 同为 `965A65FA-615D-3C5B-A1C9-A185F00A0A22`，代码段逐字节相同）。
   - `codesign --verify --deep --strict --verbose=2`：`valid on disk` + `satisfies its Designated Requirement`；
     `codesign -dv`：`Identifier=io.github.sheenling.AudioDrop`、`Format=app bundle with Mach-O thin (x86_64)`、
-    `Signature=adhoc`、`TeamIdentifier=not set`（ad-hoc、未公证）。
+    `Signature=adhoc`、`TeamIdentifier=not set`（ad-hoc、未公证；`spctl -a` 因未公证被拒属预期）；新 CDHash
+    `695b0d60070ff519ff392179936c0e5ce2cee2b6`（旧 4 文件包 `293dfd4a498c0b620deef8993209031911c7815c`）。
   - 图标 `Contents/Resources/AppIcon.icns` 105,980 字节，SHA-256
     `9ac522adca5248ed761041625112b7341842c2d149305a415bd59db9aa77e563`，与 `desktop/app/AppIcon.icns` 一致；`sips` 识别为
     1024×1024 `icns`。
-- **启动 / 默认监听（最终 DMG 干净发布二进制，TCC 仍为拒绝状态）**：
+- **启动 / 默认监听（2026-12-24 的 4 文件 DMG 上实测；干净发布二进制、TCC 仍为拒绝状态。2026-12-26 重打包后的
+  `AudioDrop` 可执行文件代码/ UUID 相同、仅签名区与 bundle 资源变化，单测、包内容、签名与静态自检已在新 DMG 上复检；
+  界面/启动/单实例/退出未在新 DMG 上重跑）**：
   - 从挂载 DMG `open AudioDrop.app` 启动成功，stdout/stderr 为空、进程存活；删除 `NSWindow Frame AudioDropMainWindow` 后重开，
     主窗口为 **720×508 pt**（内容 720×480 pt，x=439, y=137，屏幕 1598×1043），退出时又把该帧记忆写回；记忆有最小尺寸帧时恢复为
     680×458 pt（内容 680×430 pt）。
@@ -474,7 +511,8 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
    协议/帧/混音/客户端核心由 `relay_frame_test`（411 项）、`relay_loopback_test`（70 项，真实 127.0.0.1 TLS）与
    `direct_loopback_test`（889 项，真实 127.0.0.1 TCP）覆盖；cloud/direct 的真实对端互连需按 4.3 检查表补测。
 8. **OpenSSL 静态链接体积**：0.3.0 把 OpenSSL 3.5.10 静态链入，`AudioDrop` 二进制从 0.2.1 的 6,064,304 字节增至
-   13,172,896 字节，DMG 从 2,945,627 增至 5,724,855 字节；未做裁剪/upx，`otool -L` 仍只依赖系统库（19 项）。
+   13,172,896 字节，DMG 从 2,945,627 增至 5,745,701 字节（其中 2026-12-26 加入三份 licence/notice 资源使 DMG 比
+   2026-12-24 的 5,724,855 字节增加 20,846 字节）；未做裁剪/upx，`otool -L` 仍只依赖系统库（19 项）。
    arm64 构建需在同一 vcpkg 环境下重新编译 openssl（未在 Apple Silicon 实测）。
 
 ## 5. 改动文件清单
@@ -499,9 +537,13 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
   三条白色波形竖条，与 Windows/Android 标志一致）
 - `desktop/app/Info.plist.in` — bundle 信息、图标键、最低系统 12.0 与权限用途说明（麦克风 / 屏幕与系统音频录制 /
   系统音频采集 / 本地网络）
-- `desktop/build-macos.sh` — Mac 一键构建脚本（部署目标 12.0、测试二进制缺失即拒绝打包、签名前规范化 bundle 权限、
-  ad-hoc 签名、打包后自检 `plutil`/`minos`/无 Homebrew 动态库、打包前 `touch` 暂存 `AudioDrop.app` 刷新图标缓存、
-  输出 `dist/AudioDrop-macos-<arch>.dmg`；共享目录自动同步到本机工作目录）
+- `desktop/macos/bundle/LICENSE.txt`（11,324 B，Apache-2.0，同 Windows bundle）、`NOTICE.txt`（2,940 B，仓库 `NOTICE`）、
+  `THIRD-PARTY-NOTICES.txt`（42,254 B，macOS 专用：Opus BSD-3、SoXR LGPL-2.1 全文 + macOS 重链接说明、OpenSSL 3.5.10
+  Apache-2.0 全文、其余静态库列表）——由 `tmp/build_macos_licenses.py` 从 vcpkg `x64-osx/share/*/copyright`、`tmp/lgpl-2.1.txt`、
+  `github-repo/NOTICE` 与 Windows `LICENSE.txt` 生成；2026-12-26 起由 CMake 拷入 `Contents/Resources/` 并随 DMG 发布
+- `desktop/build-macos.sh` — Mac 一键构建脚本（部署目标 12.0、测试二进制缺失即拒绝打包、打包前校验三份 licence/notice
+  资源与 `desktop/macos/bundle/` 逐字节一致、签名前规范化 bundle 权限、ad-hoc 签名、打包后自检 `plutil`/`minos`/无 Homebrew
+  动态库、打包前 `touch` 暂存 `AudioDrop.app` 刷新图标缓存、输出 `dist/AudioDrop-macos-<arch>.dmg`；共享目录自动同步到本机工作目录）
 - `docs/16-macos-port.md` — 本文
 
 修改（保持 Windows 路径不变）：
@@ -520,7 +562,8 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
   切换语言时 `set_menu_language()`；初始化失败 `show_error_alert()`。
 - `desktop/app/CMakeLists.txt` — `APPLE` 分支：OBJCXX、`.mm` 源、`-fobjc-arc`、框架链接（含 OpenGL，ScreenCaptureKit
   用 `find_library` 条件链接）、`GL_SILENCE_DEPRECATION`、`MACOSX_BUNDLE` 属性、`MACOSX_BUNDLE_ICON_FILE "AppIcon"` 与
-  `Resources/AppIcon.icns`；`pcm_v2_test` 全平台。
+  `Resources/AppIcon.icns`；2026-12-26 起 `AD_MACOS_BUNDLE_RESOURCES` 还把 `desktop/macos/bundle/{LICENSE.txt,NOTICE.txt,THIRD-PARTY-NOTICES.txt}`
+  纳入 `MACOSX_PACKAGE_LOCATION "Resources"`（`COPY_OSX_CONTENT`）；`pcm_v2_test` 全平台。
 - `desktop/tests/pcm_v2_test.cpp` — 改用 `native_format`，framer 测试不再只在 `_WINDOWS` 下编译；本轮新增 float32
   立体声/单声道/6 声道、96k→48k、100 ms 大块 push、16-bit 大块 carry 用例，并修正 dither 容差断言。
 - `desktop/tests/relay_loopback_test.cpp` — 0.3.0 首次在 clang/libc++ 编译时，POSIX 分支补 `#include <fcntl.h>`

@@ -11,7 +11,9 @@
 #   2. Installs the manifest dependencies for the host triplet (arm64-osx / x64-osx), built for
 #      macOS 12.0 so the app keeps its LSMinimumSystemVersion promise.
 #   3. Configures + builds the CMake project (app bundle + pcm_v2_test + relay tests), runs the unit tests.
-#   4. Ad-hoc signs the bundle, then packages a DMG (AudioDrop.app + Applications symlink).
+#   4. Ad-hoc signs the bundle (Contents/Resources carries the icon plus LICENSE.txt, NOTICE.txt
+#      and THIRD-PARTY-NOTICES.txt from desktop/macos/bundle/), then packages a DMG
+#      (AudioDrop.app + Applications symlink).
 #
 # VMware / network shared folders (no symlink support, clang may misread sources): the source
 # tree is synced to a local work dir ($AUDIODROP_WORK_DIR, default ~/audiodrop-build) and built
@@ -193,6 +195,21 @@ if [[ -z "$APP" || ! -d "$APP" ]]; then
   echo "AudioDrop.app not found under $BUILD_DIR" >&2
   exit 1
 fi
+
+# The licence/notice texts are bundle resources (desktop/macos/bundle/ -> Contents/Resources).
+# Refuse to sign/package a build that dropped or altered them: the DMG must carry LICENSE.txt,
+# NOTICE.txt and THIRD-PARTY-NOTICES.txt.
+for f in LICENSE.txt NOTICE.txt THIRD-PARTY-NOTICES.txt; do
+  if [[ ! -s "$APP/Contents/Resources/$f" ]]; then
+    echo "missing bundle resource Contents/Resources/$f" >&2
+    exit 1
+  fi
+  if ! cmp -s "$APP/Contents/Resources/$f" "$APP_SRC_DIR/../macos/bundle/$f"; then
+    echo "bundle resource Contents/Resources/$f differs from desktop/macos/bundle/$f" >&2
+    exit 1
+  fi
+done
+echo ">> bundle resources: icon + LICENSE.txt / NOTICE.txt / THIRD-PARTY-NOTICES.txt"
 
 # The VMware shared folder reports files as 0700; normalize the bundle so an app dragged to
 # /Applications is readable by every user on the Mac (resources 0644, directories 0755).
