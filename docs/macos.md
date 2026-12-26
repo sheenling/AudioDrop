@@ -128,7 +128,7 @@
   下拉框宽度按最长选项计算（`combo_width()`，并限制在可用宽度内）；发送页开始/停止按钮用屏幕坐标固定在卡片右边缘、
   并预留整行高度防止与换行文字重叠；侧栏标语在栏内换行；`adb reverse` 说明和端口行改用当前 `display_port()` 动态生成并换行；
   macOS 英文版把设备称作 “Mac” 而不是 “PC”（`AD_PC_LABEL`，中文仍是“电脑”）。
-- **应用图标**：产品标志以 `tools/make_icon.py` 为准，Windows `desktop/app/app.ico` 与 Android 启动图标都是
+- **应用图标**：产品标志以 `desktop/app/app.ico` 与 Android 启动图标为准，都是
   **靛蓝（`#3E63DD`）圆角方块 + 三条白色波形竖条**。`desktop/app/AppIcon.icns` 按同一标志重新生成（105,980 字节；
   `AppIcon.iconset/`、`AppIcon-1024.png` 只是生成中间物，不入库也不入包）：按 macOS 图标网格取 824×824 圆角瓦片居中于
   1024 透明画布、烘焙轻微阴影，16–1024 每个尺寸直接矢量绘制（小尺寸不糊），再经 `iconutil -c icns` 打包。
@@ -339,7 +339,7 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
     `downlink tcp listen success on 0.0.0.0:42731`、`server started`，随后因 TCC 拒绝记录
     `screencapturekit shareable content failed: 用户拒绝了应用程序、窗口、显示器捕捉的TCC` 与采集失败指引；`lsof` 实测监听
     **TCP `*:42730` / `*:42731` / `*:42732` 与 UDP `*:42730` / `*:42732`**。
-  - `tools/smoke_client_v2.py 127.0.0.1 42730 2` 完成 TCP 握手并收到预期的 `PC CMD_ERROR reason=3`（采集未就绪），进程不崩溃。
+  - 协议冒烟客户端连 `127.0.0.1:42730` 完成 TCP 握手并收到预期的 `PC CMD_ERROR reason=3`（采集未就绪），进程不崩溃。
   - 直接运行第二份二进制：正常退出 0、stdout/stderr 为空、`audiodrop.log` 哈希与 mtime 不变、第一份继续存活；
     `open -n AudioDrop.app` 后仍只有 1 个进程、日志哈希不变（flock 单实例 + LaunchServices 交接延续 0.2.1 行为）。
   - 发送 SIGTERM：进程正常退出、日志出现 `server stopped`、42730–42732 全部监听关闭、`settings.ini` 原子保存（529 字节，
@@ -390,7 +390,7 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
   可达全部控件。真实 Mac 的 Metal 路径（layer-backed 自定义视图）已编译，但本机无 Metal 设备，未实跑。
 - **生命周期/单实例（最终 DMG 干净二进制）**：`auto_start=1` 且 TCC 为拒绝状态时日志出现
   `screencapturekit shareable content failed: 用户拒绝了应用程序、窗口、显示器捕捉的TCC` 与采集失败指引，进程保持存活；
-  TCP 42730/42731/42732 与 UDP 42730/42732 均在监听。`tools/smoke_client_v2.py` 对 `127.0.0.1` 和局域网 IP
+  TCP 42730/42731/42732 与 UDP 42730/42732 均在监听。协议冒烟客户端对 `127.0.0.1` 和局域网 IP
   `192.168.229.130` 都能连上 TCP 42730 并收到预期的 `CMD_ERROR reason=3`（采集未就绪），进程不崩溃。
   直接起第二份二进制：0.24 s 内以 0 退出、stdout/stderr 均为空、`audiodrop.log` 哈希不变，第一份继续存活；
   `open -n /Volumes/AudioDrop/AudioDrop.app` 同样只留一个进程、日志哈希不变。向运行中实例发 SIGTERM：进程正常退出、
@@ -403,7 +403,7 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
   `[NSApp terminate:nil]` 进入 `applicationShouldTerminate:`，同步执行终止 handler，写出完整 `settings.ini`、退出 0、
   42730/42731 监听关闭，日志有 `server stopped`；SIGTERM/SIGINT 优雅退出 0。
 - **网络/协议**：监听 TCP/UDP 42730、downlink TCP 42731、uplink TCP/UDP 42732（默认端口）。
-  `tools/smoke_client_v2.py` 在 2026-12-20 曾用绕过 TCC 的临时测试构建实测：对 `127.0.0.1` 和局域网 IP `192.168.229.130`
+  协议冒烟客户端在 2026-12-20 曾用绕过 TCC 的临时测试构建实测：对 `127.0.0.1` 和局域网 IP `192.168.229.130`
   均返回 `OK`（2–3 秒收到 267–386 帧、1440 字节/帧，`malformed=0`、`seq_jumps=0`、`ts_bad=0`）。本轮最终发布包在 TCC
   拒绝状态下复测：两个地址都能完成 TCP 握手并收到预期的 `CMD_ERROR reason=3`（采集未就绪）。本轮还修复了
   `get_address_list()` 在 macOS 上收集无效/链路本地/隧道地址的问题和 `select_default_address()` 的掩码错误，以及 v1 PCM

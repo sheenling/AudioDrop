@@ -279,6 +279,14 @@ Opus `.so` is not committed) — dependencies come from vcpkg and Gradle.
 - [relay/README.md](relay/README.md) — optional cloud relay: Go server and agent layout, build/tests, offline Linux packages, server CLI
 - [docs/macos.md](docs/macos.md) — macOS port details: ScreenCaptureKit/AUHAL backends, icon, localized menus, Metal/OpenGL views, termination, `flock` single-instance handoff, permissions, build steps, audit fixes and the macOS version compatibility notes (Chinese)
 
+## Repository contents
+
+This repository contains source code, build files and documentation only.
+Local helper scripts (PowerShell/Python dev tools, `tools/`), build outputs,
+dependency caches, logs, signing keys and release artifacts are intentionally
+untracked (see `.gitignore`) — do not commit or upload them here; release
+artifacts are attached to [Releases](https://github.com/sheenling/AudioDrop/releases).
+
 ## Licence
 
 Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

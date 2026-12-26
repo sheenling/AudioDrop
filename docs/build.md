@@ -235,6 +235,10 @@ plus real host/guest DirectClient loopback sockets.
 
 ## Repo layout
 
+Source code, build files and documentation only: local helper scripts (`tools/`,
+`*.ps1`), build outputs, caches, logs, signing keys and release artifacts are
+git-ignored and must stay untracked.
+
 | Path | What it is |
 |---|---|
 | `README.md`, `docs/` | quick start plus `usage.md`, `design.md`, `build.md` and `macos.md` (macOS port notes) |
@@ -248,7 +252,6 @@ plus real host/guest DirectClient loopback sockets.
 | `desktop/build-macos.sh` | macOS one-command build: vcpkg deps, CMake + Ninja build, `pcm_v2_test` + `relay_frame_test` + `relay_loopback_test` + `direct_loopback_test`, licence/notice resource check, ad-hoc signing, `dist/AudioDrop-macos-<arch>.dmg` |
 | `desktop/LICENSE.audio-share` | upstream audio-share licence (Apache-2.0) |
 | `desktop/installer/` | NSIS installer script + bundle payload (`README.txt`, `LICENSE.txt`, `THIRD-PARTY-NOTICES.txt`) |
-| `tools/` | protocol smoke clients and helper scripts (`smoke_client_v2.py`, `smoke_client.py`, `uplink_client_v2.py`, …) |
 | `android/app/src/main/java/` | Compose UI, playback/uplink services, injection (`inject/`), floating ball |
 | `android/app/src/main/cpp/` | Opus JNI wrapper source + optional CMake recipe |
 | `android/app/src/main/assets/` | `third_party_licenses.txt` (shown in Settings → About) |
