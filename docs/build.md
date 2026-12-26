@@ -106,7 +106,7 @@ or the Metal layer/queue is unusable, it falls back to `NSOpenGLView` (OpenGL
 binary targets macOS 12.0 and above, but only macOS 15.8.1 has been run-tested;
 macOS 12–14 and 26+ are untested (only system libraries, runtime `@available`
 guards; OpenGL is deprecated, so use a Metal-capable Mac on 26+; see
-[16-macos-port.md](16-macos-port.md) §2.4).
+[macos.md](macos.md) §2.4).
 The DMG is ad-hoc signed and not notarized; a downloaded copy is quarantined
 and on macOS 15+ right-click → Open no longer bypasses Gatekeeper — use
 System Settings → Privacy & Security → Open Anyway, or
@@ -244,7 +244,7 @@ plus real host/guest DirectClient loopback sockets.
 
 | Path | What it is |
 |---|---|
-| `README.md`, `docs/` | quick start plus `usage.md`, `design.md`, `build.md` and `16-macos-port.md` (macOS port notes) |
+| `README.md`, `docs/` | quick start plus `usage.md`, `design.md`, `build.md` and `macos.md` (macOS port notes) |
 | `LICENSE`, `NOTICE` | Apache-2.0 licence and third-party credits |
 | `desktop/app/` | the ImGui UI and app entry (`src/main.cpp`, resources) plus `macos_shell.mm` / `Info.plist.in` for the Cocoa/Metal/OpenGL shell |
 | `desktop/core/` | audio-share's capture/transport engine (WASAPI on Windows; ScreenCaptureKit + AUHAL under `src/macos/` on macOS) plus the PCM v2 framer, Opus wrapper and uplink jitter buffer |

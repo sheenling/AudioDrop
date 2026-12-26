@@ -1,4 +1,4 @@
-# 16 · macOS 桌面端（Mac ↔ Android）
+# macOS 桌面端（Mac ↔ Android）
 
 > 状态：**macOS 0.3.0 已在 Intel Mac 上重新构建、跑完四项单测并完成界面/启动/单实例/退出/打包实测**（2026-12-24，macOS 15.8.1 x86_64，
 > VMware 虚拟机）。0.3.0 新增两项可选/附加传输：**AudioDrop Relay 云端中继**（`cloud_relay` 默认关）与始终可用的
@@ -544,7 +544,7 @@ touch 同步后的文件避免 Ninja 沿用旧的 patched 目标文件，产物�
 - `desktop/build-macos.sh` — Mac 一键构建脚本（部署目标 12.0、测试二进制缺失即拒绝打包、打包前校验三份 licence/notice
   资源与 `desktop/macos/bundle/` 逐字节一致、签名前规范化 bundle 权限、ad-hoc 签名、打包后自检 `plutil`/`minos`/无 Homebrew
   动态库、打包前 `touch` 暂存 `AudioDrop.app` 刷新图标缓存、输出 `dist/AudioDrop-macos-<arch>.dmg`；共享目录自动同步到本机工作目录）
-- `docs/16-macos-port.md` — 本文
+- `docs/macos.md` — 本文
 
 修改（保持 Windows 路径不变）：
 - `desktop/core/src/pcm_v2.hpp` / `.cpp` — 新增平台无关的 `pcm_v2::native_format` 与 `framer::configure(native_format…)`；

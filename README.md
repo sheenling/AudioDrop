@@ -77,7 +77,7 @@ same Direct and Cloud pages); Android APKs 2026-12-25.
 | | |
 |---|---|
 | Windows | 10 / 11, 64-bit. The installer is per-user (no admin). A machine without the VC++ 2015-2022 redistributable needs it installed. |
-| macOS | 12.0+ (Monterey or newer); system-sound capture needs 13+. Only macOS 15.8.1 x86_64 has been run-tested (12–14 and 26+ are untested; TCC-granted capture, real Metal and live Cloud/Direct peer sessions were not exercised there). OpenSSL 3.5.10 is linked statically for the optional cloud relay; Direct LAN uses plain TCP. The shipped `x64` DMG is for Intel Macs — on Apple Silicon run it through Rosetta 2 or build the native `arm64` package with `desktop/build-macos.sh` (Apple has said macOS 26 is the last Intel Mac release and Rosetta 2 runs through macOS 27). See the macOS notes below and [docs/16-macos-port.md](docs/16-macos-port.md). |
+| macOS | 12.0+ (Monterey or newer); system-sound capture needs 13+. Only macOS 15.8.1 x86_64 has been run-tested (12–14 and 26+ are untested; TCC-granted capture, real Metal and live Cloud/Direct peer sessions were not exercised there). OpenSSL 3.5.10 is linked statically for the optional cloud relay; Direct LAN uses plain TCP. The shipped `x64` DMG is for Intel Macs — on Apple Silicon run it through Rosetta 2 or build the native `arm64` package with `desktop/build-macos.sh` (Apple has said macOS 26 is the last Intel Mac release and Rosetta 2 runs through macOS 27). See the macOS notes below and [docs/macos.md](docs/macos.md). |
 | Android | 7.0+ (API 24). 麦克风 injection: Android 12+. 本机外放 capture: Android 10+. |
 | Network | Same LAN, Wi-Fi or USB tethering (or `adb reverse`). Nothing is exposed to the internet — but see the trusted-network note under [Notes](#notes). |
 
@@ -277,7 +277,7 @@ Opus `.so` is not committed) — dependencies come from vcpkg and Gradle.
 - [docs/design.md](docs/design.md) — transport, protocol, injection and ports
 - [docs/build.md](docs/build.md) — build from source, repository layout
 - [relay/README.md](relay/README.md) — optional cloud relay: Go server and agent layout, build/tests, offline Linux packages, server CLI
-- [docs/16-macos-port.md](docs/16-macos-port.md) — macOS port details: ScreenCaptureKit/AUHAL backends, icon, localized menus, Metal/OpenGL views, termination, `flock` single-instance handoff, permissions, build steps, audit fixes and the macOS version compatibility notes (Chinese)
+- [docs/macos.md](docs/macos.md) — macOS port details: ScreenCaptureKit/AUHAL backends, icon, localized menus, Metal/OpenGL views, termination, `flock` single-instance handoff, permissions, build steps, audit fixes and the macOS version compatibility notes (Chinese)
 
 ## Licence
 
