@@ -13,7 +13,7 @@ PCM v1）；0.3.0 起同样提供可选的**云端中继（AudioDrop Relay）**�
 |---|---|
 | 系统 | macOS 12.0（Monterey）及以上；系统声音采集需要 macOS 13+ |
 | 发布包 | `AudioDrop-macos-x64.dmg`（Intel x86_64，GitHub 最新发布 0.3.0） |
-| 源码版本 | 0.3.1（2026-12-31 已用当前源码构建 x64 DMG 并通过四项单测（macOS 15.8.4）；尚未发布到 GitHub Releases） |
+| 源码版本 | 0.3.1（2026-12-31 已用当前源码构建 x64 DMG 并通过四项单测（macOS 15.8.4）；已打 `v0.3.1` 标签，尚未发布到 GitHub Releases） |
 | Apple Silicon | 通过 Rosetta 2 运行 x64 包，或用 `desktop/build-macos.sh` 构建原生 `arm64` 包 |
 
 1. 打开 DMG，把 `AudioDrop.app` 拖入 Applications，然后启动。

@@ -18,10 +18,10 @@ same UI and wire protocol. The Android app is Jetpack Compose. Virtual-mic
 injection on Android 12+ works through wireless ADB, Shizuku or root — plain
 playback needs none of them.
 
-**Source version:** the current source tree is **0.3.1** — not yet released
-(the latest published release and the downloads below are **0.3.0**; no
-`v0.3.1` tag exists yet). A build from this source reports 0.3.1 (Android
-`versionCode 3020`).
+**Source version:** the current source tree is **0.3.1** — tagged `v0.3.1`,
+not yet published as a GitHub Release (the latest published release and the
+downloads below are **0.3.0**). A build from this source reports 0.3.1
+(Android `versionCode 3020`).
 
 ## What's new in 0.3.0
 
@@ -78,8 +78,8 @@ existing modes are unchanged.
 | `AudioDrop-server-linux-arm64.zip` | offline Linux arm64 relay server package — version 0.3.0 |
 
 All are attached to [Releases](https://github.com/sheenling/AudioDrop/releases).
-These are the latest released **0.3.0** builds; the source tree is 0.3.1
-(see above), not yet released.
+These are the latest published **0.3.0** builds; the source tree is 0.3.1
+(tagged `v0.3.1`, see above), not yet published as a GitHub Release.
 
 ## Quick start
 
