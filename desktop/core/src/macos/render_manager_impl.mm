@@ -72,11 +72,10 @@ AudioDeviceID resolve_output_device(const std::string& endpoint_id)
         return kAudioObjectUnknown;
     }
     AudioDeviceID dev = kAudioObjectUnknown;
-    AudioValueTranslation tr { &cf, sizeof(cf), &dev, sizeof(dev) };
-    UInt32 size = sizeof(tr);
+    UInt32 size = sizeof(dev);
     AudioObjectPropertyAddress addr { kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal,
                                       kAudioObjectPropertyElementMain };
-    const OSStatus st = AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, nullptr, &size, &tr);
+    const OSStatus st = AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, sizeof(cf), &cf, &size, &dev);
     CFRelease(cf);
     return st == noErr ? dev : kAudioObjectUnknown;
 }
