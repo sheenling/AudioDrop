@@ -27,6 +27,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.util.Log
 import com.flyfishxu.kadb.Kadb
+import io.github.mkckr0.audio_share_app.R
 import com.flyfishxu.kadb.cert.KadbCert
 import com.flyfishxu.kadb.shell.AdbShellResponse
 import java.io.File
@@ -96,6 +97,7 @@ object WirelessAdb {
 
     suspend fun pair(context: Context, endpoint: Endpoint, code: String): Result<Unit> =
         withContext(Dispatchers.IO) {
+            InjectText.init(context)
             lastError = null
             val outcome = runCatching {
                 ensureIdentity(context)
@@ -157,11 +159,12 @@ object WirelessAdb {
      * that is the only way to tell "adbd answered" from "the object was constructed".
      */
     suspend fun openSession(context: Context): Result<Kadb> = withContext(Dispatchers.IO) {
+        InjectText.init(context)
         lastError = null
         runCatching {
             ensureIdentity(context)
             if (!wirelessDebuggingEnabled(context)) {
-                throw IllegalStateException("无线调试未开启：请到 开发者选项 → 无线调试 打开后再试")
+                throw IllegalStateException(InjectText.get(R.string.wireless_err_disabled))
             }
             // Right after a pairing adbd tears its listener down and re-binds on a new port, so the
             // first round can legitimately find nothing. Give it two rounds ~1 s apart; each round
@@ -204,7 +207,9 @@ object WirelessAdb {
                         Log.i(TAG, "connected via $host:$port")
                         return@withContext Result.success(kadb)
                     }
-                    last = probe.exceptionOrNull() ?: IllegalStateException("adbd 无响应（$host:$port）")
+                    last = probe.exceptionOrNull() ?: IllegalStateException(
+                        InjectText.get(R.string.wireless_err_no_response, host, port)
+                    )
                     runCatching { kadb.close() }
                     Log.w(TAG, "connect $host:$port failed: ${describe(last!!)}")
                 }
@@ -212,10 +217,10 @@ object WirelessAdb {
                     Log.i(TAG, "no endpoint answered yet; retrying after adbd rebinds")
                     delay(1200)
                 } else {
-                    throw last ?: IllegalStateException("没找到 adbd 端口：请确认「无线调试」还开着")
+                    throw last ?: IllegalStateException(InjectText.get(R.string.wireless_err_no_port))
                 }
             }
-            throw IllegalStateException("没找到 adbd 端口：请确认「无线调试」还开着")
+            throw IllegalStateException(InjectText.get(R.string.wireless_err_no_port))
         }.onFailure {
             lastError = describe(it)
             Log.w(TAG, "openSession failed: $lastError", it)

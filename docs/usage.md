@@ -17,15 +17,20 @@ brings the existing window back, even from the tray.
 
 ### Pages
 
+The sidebar lists, from top to bottom, 状态 / Status, 发送 / Send, 接收 /
+Receive, 直连 / Direct, 云端 / Cloud (only while 设置 → 云端中继 is on) and
+设置 / Settings. At the bottom of the sidebar, on every page, are the global
+启动 / 停止 button (it turns into 重新启动 / Restart if capture died), the
+run-state line and the version. Capture is started and stopped only there.
+
 | Page | What it does |
 |---|---|
-| 状态 / Status | start/stop/restart, run state, the listening address, the current source and the number of connected phones; a card shows the address to type on the phone with a copy button |
-| 发送 / Send | pick the source — 电脑输出 · 系统声音 (WASAPI loopback of what the PC plays) or 电脑输入 · 麦克风 (a real recording device) — and the stream format: protocol (PCM v2 / PCM v1 legacy), codec (PCM / Opus), PCM bit depth and frame length |
-| 链路 / Link | bind address (choose an adapter, `127.0.0.1` for local/adb reverse, or `0.0.0.0` for all) and port (default `42730`) |
-| 接收 / Receive | which output device plays the phone's audio; the two uplink lanes (本机麦克风 / 本机外放) are independent and are started from the phone |
+| 状态 / Status | run state (运行中 / 未运行 / 采集已中断), the listening address and the current source, three live stats (已连接设备 / 采样率 / 声道), the bind address (choose an adapter, `127.0.0.1` for local/adb reverse, or `0.0.0.0` for all) and port (default `42730`), and a card showing the address to type on the phone with a copy button; the old 链路 / Link page was merged here |
+| 发送 / Send | pick the source — 电脑输出 · 系统声音 (WASAPI loopback of what the PC plays) or 电脑输入 · 麦克风 (a real recording device) — and the stream format: protocol (PCM v2 / PCM v1 legacy), codec (PCM / Opus), PCM bit depth and frame length; at the bottom, the publish cards (see below) |
+| 接收 / Receive | which output device plays the phone's audio; the two uplink lanes (麦克风 / 外放, the phone's real microphone and its own output) are independent and are started from the phone |
 | 设置 / Settings | launch behaviour, log level, language, log folder, About, and the optional 云端中继（AudioDrop Relay）switch |
-| 直连 / Direct | Direct LAN (ADP/1), no server: host or join another endpoint on the same network with an address, port and 6-digit pairing code; play the peer's audio and publish the Send-page capture (version 0.3.0) |
-| 云端 / Cloud | optional AudioDrop Relay, shown when 设置 → 云端中继 is on: paste/import the invite, connect, pick room streams and listen mode, and publish the Send-page capture |
+| 直连 / Direct | Direct LAN (ADP/1), no server: host or join another endpoint on the same network with an address, port and 6-digit pairing code; play the peer's audio (version 0.3.0) |
+| 云端 / Cloud | optional AudioDrop Relay, shown when 设置 → 云端中继 is on: paste/import the invite, connect, pick room streams and listen mode |
 
 Format details on 发送: **protocol** is `PCM v2` (default) or `PCM v1` legacy
 (`settings.ini` `proto_version=2|1`) and applies on the next connection.
@@ -40,14 +45,36 @@ format is always 48 kHz stereo: mono devices are upmixed on the PC and other
 device rates are resampled by soxr. Codec, bit depth and frame length changes
 apply after Stop → Start; the protocol version applies on the next connection.
 
-### 链路 / Link page
+### Publishing from 发送 / Send
 
-The address is the network adapter to listen on: an adapter's address,
-`127.0.0.1` (local only, for `adb reverse`) or `0.0.0.0` (all adapters). The
-port defaults to `42730` and is clamped to 1–65533, because the uplink listens
-on port + 2. While the agent is running, address and port edits apply only
-after 停止 → 启动 — the page keeps showing the address it is actually listening
-on so phones can keep using it.
+The publish cards at the bottom of 发送 / Send reuse the capture selected above
+them (电脑输出 · 系统声音 or 电脑输入 · 麦克风) and never start capture by
+themselves:
+
+- **发布本机采集到云端 / Publish local capture to the cloud** — only shown
+  while 设置 → 云端中继 is on; stored as `cloud_publish`.
+- **发布本机采集（给对端收听）/ Publish local capture (for the peer to
+  listen)** — always shown; stored as `direct_publish`.
+
+Ticking either card switches the capture to Opus (PCM v2, 10 ms frames) if it
+is still PCM and notes that 停止 → 启动 is needed; the relay and Direct LAN
+only carry Opus. Use the global 启动 / 停止 button in the sidebar to run
+capture; while capture is stopped or still encodes PCM the card warns that
+there are no Opus frames to send.
+
+### 状态 / Status page
+
+The first card shows the run state (运行中 / 未运行 / 采集已中断 with the
+capture error), the address the server is actually listening on and the
+source. Three live stats follow: 已连接设备 (phones holding a playback), 采样率
+and 声道. The **监听地址** card holds the old 链路 / Link controls: the address
+is the network adapter to listen on — an adapter's address, `127.0.0.1` (local
+only, for `adb reverse`) or `0.0.0.0` (all adapters) — and the port (default
+`42730`, clamped to 1–65533 because the uplink listens on port + 2). While the
+agent is running, address and port edits apply only after 停止 → 启动 and the
+page keeps showing the address it is actually listening on so phones can keep
+using it. Below it, a card shows the address to type on the phone with a
+复制 / Copy button, then any start error (启动失败) and the connection notes.
 
 ### 接收 / Receive page
 
@@ -105,16 +132,16 @@ cannot carry — use Wi-Fi or USB tethering for v1 playback.
 
 The macOS agent (`AudioDrop.app` from `AudioDrop-macos-x64.dmg`, or built with
 `desktop/build-macos.sh`; `Contents/Resources/` ships `LICENSE.txt`,
-`NOTICE.txt` and a macOS `THIRD-PARTY-NOTICES.txt`) reuses the same UI pages,
-Send format options, protocol and ports as the Windows agent below. On 0.3.0
-the sidebar also has the always-visible **直连 / Direct** page and, after
-设置 → 云端中继（AudioDrop Relay）is turned on, the **云端 / Cloud** page
-(invite import, connect, streams, listen mode and publish); their settings
-are stored as `cloud_*` / `direct_*` keys in the same `settings.ini`, and the
-cloud relay's OpenSSL is linked into the app statically (no third-party
-dylibs). With the cloud switch off (the default) no cloud socket is opened
-and the LAN behaviour is unchanged. Use the cloud and Direct LAN steps further
-down in this document.
+`NOTICE.txt` and a macOS `THIRD-PARTY-NOTICES.txt`) reuses the same UI, pages,
+Send format options, protocol and ports as the Windows agent below. The
+sidebar is the same as on Windows: 状态 / 发送 / 接收 / 直连 / 云端 (only after
+设置 → 云端中继（AudioDrop Relay）is turned on) / 设置, with the global
+启动 / 停止 button at the bottom and the publish cards on 发送 / Send. The
+cloud and Direct pages keep their settings as `cloud_*` / `direct_*` keys in
+the same `settings.ini`, and the cloud relay's OpenSSL is linked into the app
+statically (no third-party dylibs). With the cloud switch off (the default) no
+cloud socket is opened and the LAN behaviour is unchanged. Use the cloud and
+Direct LAN steps further down in this document.
 
 - **State** — `settings.ini` and `audiodrop.log` live in
   `~/Library/Application Support/AudioDrop/` (a signed `.app` bundle is not
@@ -178,10 +205,10 @@ Five tabs: **首页**, **注入**, **声音**, **直连**, **设置**. Turning o
   sets the speaker level. Neither follows the phone's volume keys.
 - **发送（手机 → 电脑）** — the master switch starts the last-used lane. The
   chips are toggles:
-  - **本机麦克风** — stream the phone's real microphone.
-  - **本机外放** — stream other apps' playback (Android 10+, screen-capture
-    consent; calls cannot be captured and apps may opt out).
-  - **两个都发** — both lanes at once.
+  - **手机麦克风 / Phone microphone** — stream the phone's real microphone.
+  - **手机输出声 / Phone output** — stream other apps' playback (Android 10+,
+    screen-capture consent; calls cannot be captured and apps may opt out).
+  - **两个都发 / Both** — both lanes at once.
   Each sending lane shows its state, data sent, dropped frames, queue delay,
   input device / channels and errors.
 - **状态** — playback log and errors; when playback drops samples it adds
@@ -212,13 +239,13 @@ cloud relay.
 - **Status** — state, last error, peer device, RTT, session id, rx/tx bytes and
   media frames, the received stream's label/source/channels/frame/bitrate and
   the local jitter/PLC/late/drop counters while listening.
-- **Publish** — 关闭 / 麦克风 / 本机外放 (Off / Microphone / Device audio) sends
-  this phone's audio to the peer; device audio needs Android 10+, the
-  microphone permission and screen-capture consent, exactly as for the cloud
-  relay. Publishing is enabled while a peer is connected.
+- **Publish** — 关闭 / 手机麦克风 / 手机输出声 (Off / Phone microphone / Phone
+  output) sends this phone's audio to the peer; 手机输出声 needs Android 10+,
+  the microphone permission and screen-capture consent, exactly as for the
+  cloud relay. Publishing is enabled while a peer is connected.
 - **Injection** — “将直连收到的声音注入” feeds the peer's audio into the
   injection channel when injection is attached and the Home receive mode is
-  注入 or 外放 + 注入 (same gate as the cloud relay).
+  麦克风 or 外放 + 注入 (same gate as the cloud relay).
 - Direct LAN is **plaintext** on the local network; the pairing code only
   gates joining and does not encrypt audio. Use it on trusted networks only.
 
@@ -280,7 +307,7 @@ on 设置.
 | 注入 | 打开无线调试页面, 清除已保存的配对密钥 (after a failed pairing or a new wireless-debugging session) |
 | 后台运行 | 请求忽略电池优化 / 电池优化设置 — needed for long sessions on aggressive ROMs; the 悬浮球 row turns on the floating ball (overlay permission). Its panel has connect, inject, the three receive modes, volume/gain, the three send lanes and start/stop |
 | 麦克风 | 用哪个麦克风发送 (跟随系统 / 手机内置麦克风 / 耳机麦克风), 发送声道数 (自动 / 单声道 / 立体声) — both in one dialog |
-| 外放捕获支持 | lists the apps whose audio cannot be captured |
+| 手机输出声捕获支持 | lists the apps whose audio cannot be captured |
 | 通知 | 通知设置 |
 | 关于 | 许可证, GitHub 发布页 |
 
@@ -291,7 +318,7 @@ and 注入重采样 are on, Wi-Fi 高性能锁 is off; 抖动缓冲 15 ms, 缓�
 The **Quick Settings tile** toggles playback. The floating ball can start and
 stop both directions from its panel; on Android 14+ microphone capture must be
 started from the app itself, so the ball asks you to open AudioDrop for
-本机麦克风.
+手机麦克风 (Phone microphone).
 
 ### Permissions
 
@@ -299,21 +326,21 @@ started from the app itself, so the ball asks you to open AudioDrop for
   multicast lock is taken while 无线 ADB pairing searches for the pairing port
   over mDNS.
 - **麦克风 (RECORD_AUDIO)** — requested from 首页 the first time a send lane
-  starts; both lanes need it (本机外放's playback capture requires it too).
+  starts; both lanes need it (手机输出声's playback capture requires it too).
 - **通知 (Android 13+)** — foreground-service notifications for playback and
   sending; 无线 ADB pairing needs the notification permission to show the
   six-digit-code prompt.
-- **屏幕录制** — the system consent dialog for 本机外放, shown when the lane starts.
+- **屏幕录制** — the system consent dialog for 手机输出声, shown when the lane starts.
 - **悬浮球** — the overlay permission is granted on the system screen when the
   switch under 设置 → 后台运行 is turned on.
 - **忽略电池优化** — optional, from 设置 → 后台运行.
-- **修改音频设置 (MODIFY_AUDIO_SETTINGS)** — install-time only. Lets 本机外放
-  capture (LAN uplink and cloud/Direct device-audio publishing) mute the media
+- **修改音频设置 (MODIFY_AUDIO_SETTINGS)** — install-time only. Lets 手机输出声
+  capture (LAN uplink and cloud/Direct 手机输出声 publishing) mute the media
   stream while it records, since playback capture takes the mix before volume
   is applied, and restore the previous volume afterwards; if a ROM refuses the
   mute, playback simply stays audible.
 - **Installed-app list (QUERY_ALL_PACKAGES)** — lists launcher apps and all
-  recorders for the 跟随应用 picker, and the apps scanned by 外放捕获支持.
+  recorders for the 跟随应用 picker, and the apps scanned by 手机输出声捕获支持.
 - No location, contacts or storage permission is requested.
 
 ## Troubleshooting
@@ -321,10 +348,10 @@ started from the app itself, so the ball asks you to open AudioDrop for
 | Symptom | What to check |
 |---|---|
 | 连不上 / 连接超时 | same LAN; firewall allowed; the address on the PC's 状态 page; port `42730` |
-| 电脑端还没有开始采集声音 | press 启动 on the PC's 状态 page |
-| 需要屏幕录制授权 | allow the consent dialog, then turn 本机外放 on again |
+| 电脑端还没有开始采集声音 | press 启动 at the bottom of the PC app's sidebar (any page; the 状态 page shows the address) |
+| 需要屏幕录制授权 | allow the consent dialog, then turn 手机输出声 on again |
 | 麦克风正被其它应用占用 | close the other recorder (call app, voice assistant) |
-| 外放捕获需要 Android 10 及以上 | 本机外放 is unavailable on Android 8/9; 本机麦克风 still works |
+| 手机输出声捕获需要 Android 10 及以上 | 手机输出声 is unavailable on Android 8/9; 手机麦克风 still works |
 | Android 14+ 只允许从应用内启动麦克风采集 | open AudioDrop and start the lane there, not from the floating ball |
 | 注入需要 Android 12 及以上 | injection is unavailable below Android 12 |
 | 注入需要 48 kHz | enable 注入重采样 or set the PC to `48000 Hz` |
@@ -367,10 +394,12 @@ default and changes nothing while disabled.
    or server-side sources only (`tone` / `wav48` / `exec`). Cloud audio plays
    on the speaker; on Android an explicit send-cloud-audio-to-injection switch
    feeds it to the injection path when injection is attached.
-4. Publishing: desktop publishes its current Send-page capture (set the codec
-   to Opus — the page switches and notes that it applies after Stop → Start).
-   Android offers Off / Microphone / Device audio (screen-capture consent) as
-   the cloud publish source.
+4. Publishing: desktop ticks **发布本机采集到云端 / Publish local capture to
+   the cloud** on 发送 / Send — it switches the capture codec to Opus (applies
+   after 停止 → 启动), does not start capture by itself (use 启动 at the bottom
+   of the sidebar) and reuses the source chosen on that page. Android offers
+   关闭 / 手机麦克风 / 手机输出声 (Off / Phone microphone / Phone output;
+   手机输出声 needs screen-capture consent) as the cloud publish source.
 5. Turning the master switch off hides the cloud pages, disconnects, and
    removes the network callback and foreground service.
 
@@ -395,14 +424,16 @@ always available, and the PC-hosted LAN mode and cloud relay are unchanged.
    **连接 / Connect**. One guest at a time; a failed attempt is reported and
    retried manually (no automatic reconnect).
 3. Either side may publish: desktop — tick **发布本机采集（给对端收听）/
-   Publish local capture to the peer** and run the Send-page capture with codec
-   Opus (the checkbox switches the codec to Opus and notes that Stop → Start is
-   needed; turning publish on does not start capture by itself, use Start/Stop
-   on the Status page); Android — **关闭 / 麦克风 / 本机外放** in the Publish card
-   (the usual microphone / screen-capture permissions apply).
+   Publish local capture to the peer** at the bottom of 发送 / Send and start
+   capture with 启动 / 停止 in the sidebar (the card switches the codec to Opus
+   and notes that 停止 → 启动 is needed; turning publish on does not start
+   capture by itself, and the publish source is the source chosen above on
+   发送 / Send); Android — **关闭 / 手机麦克风 / 手机输出声** (Off / Phone
+   microphone / Phone output) in the Publish card (the usual microphone /
+   screen-capture permissions apply).
 4. Received audio plays automatically on both sides; Android can additionally
    send it to the injection path with the injection switch (it needs injection
-   attached and 注入 or 外放 + 注入 selected on 首页).
+   attached and 麦克风 or 外放 + 注入 selected on 首页).
 5. **Stop hosting / 断开 / Disconnect** ends the session; the host returns to
    listening after a guest leaves, the guest returns to idle.
 

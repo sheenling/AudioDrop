@@ -5,5 +5,6 @@
 *.jar binary
 gradlew text eol=lf
 *.ico binary
+*.icns binary
 *.webp binary
 *.jks binary

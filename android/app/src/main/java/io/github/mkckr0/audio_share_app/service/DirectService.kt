@@ -631,7 +631,7 @@ class DirectService : Service() {
                             )
                         }
                         if (record == null) {
-                            DirectController.onPublishResult(false, 0, "Microphone unavailable (${MicCapture.lastError ?: "unknown"})")
+                            DirectController.onPublishResult(false, 0, "Phone microphone unavailable (${MicCapture.lastError ?: "unknown"})")
                             return@launch
                         }
                         handedOff = requestPublishWithRecord(gen, epoch, c, record, MicCapture.actualChannels, source)
@@ -652,7 +652,7 @@ class DirectService : Service() {
                         }
                         record = withContext(Dispatchers.IO) { PlaybackCapture.open(appContext, proj) }
                         if (record == null) {
-                            DirectController.onPublishResult(false, 0, "Device audio unavailable (${PlaybackCapture.lastError ?: "unknown"})")
+                            DirectController.onPublishResult(false, 0, "Phone output unavailable (${PlaybackCapture.lastError ?: "unknown"})")
                             return@launch
                         }
                         muteSpeakerForDevicePublish()

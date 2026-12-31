@@ -92,7 +92,10 @@ fun HomeScreen(viewModel: HomeScreenViewModel = viewModel()) {
             // choice highlights nothing and shows no volume bar. prefs.mode only updates when the user
             // actually taps a chip, and can itself be null (never chosen), so keep its nullability here.
             var receiveMode by remember { mutableStateOf(prefs.mode) }
+            // Both sliders are shared with the floating ball panel (same prefs), so they are hoisted
+            // here and re-read in LifecycleStartEffect below whenever Home comes back to the front.
             var gain by remember { mutableFloatStateOf(prefs.gainPercent / 100f) }
+            var speaker by remember { mutableFloatStateOf(prefs.speakerVolume) }
 
             // InjectRuntime is a plain static shared with the instrumentation, so it does not
             // recompose by itself; poll it while this screen is visible.
@@ -357,7 +360,6 @@ fun HomeScreen(viewModel: HomeScreenViewModel = viewModel()) {
                     // injection gain above. Shown for speaker and speaker+inject — and never before the
                     // user has picked anything.
                     if (speakerActive) {
-                        var speaker by remember(receiveMode) { mutableFloatStateOf(prefs.speakerVolume) }
                         // Switching into mic mode sets the media volume to 0, so re-apply the user's
                         // own speaker level whenever the mode shows this slider again. Without this
                         // the slider came back at 0 % and the speaker stayed silent.
@@ -426,6 +428,10 @@ fun HomeScreen(viewModel: HomeScreenViewModel = viewModel()) {
                 // mode may have been switched on the float ball, the connection may have been made
                 // there. Without re-reading, this page keeps showing stale highlights.
                 receiveMode = prefs.mode
+                // The float ball panel edits the same gain and speaker volume; re-read them too so
+                // the two sliders (and their % labels) do not show the values from before the panel.
+                gain = prefs.gainPercent / 100f
+                speaker = prefs.speakerVolume
                 val listener = object : Player.Listener {
                     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                         started = playWhenReady
@@ -694,7 +700,18 @@ private fun SendCard() {
         title = context.getString(R.string.sending_card_title),
         checked = anyRunning,
         onCheckedChange = { on ->
-            if (on) startLane(lastSource) else stopAllLanes()
+            if (on) {
+                // The floating ball panel can change the last source too; re-read the pref instead
+                // of trusting the value captured when this card composed.
+                lastSource = if (prefs.lastUplinkSource == UplinkController.Source.PLAYBACK.name) {
+                    UplinkController.Source.PLAYBACK
+                } else {
+                    UplinkController.Source.MIC
+                }
+                startLane(lastSource)
+            } else {
+                stopAllLanes()
+            }
         },
     ) {
         // Same layout as the receive card above: one chip row. Mic and speaker can be chosen singly or

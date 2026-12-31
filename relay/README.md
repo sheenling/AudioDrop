@@ -1,6 +1,6 @@
 # AudioDrop Relay (`relay/`)
 
-Go module for **AudioDrop Relay 0.3.0** — the optional single-port TLS audio
+Go module for **AudioDrop Relay 0.3.1** — the optional single-port TLS audio
 relay (ARP/1), the offline Linux server package, and the optional server-side
 audio agent (`audiodrop-agent`).
 
@@ -30,7 +30,7 @@ relay/
 │   ├── opus/                      libopus encoder (cgo && linux) + stub (!cgo || !linux)
 │   ├── ogg/                       pure-Go Ogg Opus writer (CRC, pages, lacing, EOS)
 │   ├── agent/                     agent config, sources (tone/wav48/exec), recorder, reconnect loop
-│   └── version/                   Version = "0.3.0", Protocol = 1
+│   └── version/                   Version = "0.3.1", Protocol = 1
 ├── tools/
 │   ├── pack/                      stdlib zip packer used by build.sh (no zip binary required)
 │   └── smoke/                     no-phone smoke client: dial with invite, AUTH, WELCOME, PING/PONG

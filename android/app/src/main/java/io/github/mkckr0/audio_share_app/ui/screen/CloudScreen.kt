@@ -2,8 +2,8 @@
  *    Phone screen — Cloud / Room (AudioDrop Relay 0.3.0).
  *
  *    Everything here is hidden / inert unless the persisted `cloud_relay_enabled` master switch is
- *    ON. With the switch off the screen only shows the switch and an explanation, exactly like
- *    0.2.1 with no cloud feature.
+ *    ON. The switch and the Cloud / Room entry live in Settings; this screen only keeps a defensive
+ *    notice for the case where it is opened while the switch is off.
  */
 
 package io.github.mkckr0.audio_share_app.ui.screen
@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.CallMerge
-import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -214,19 +213,9 @@ fun CloudScreen(onBack: () -> Unit = {}) {
             )
         }
 
-        // Master switch: always visible so the feature can be turned on; everything below is hidden
-        // while it is off.
-        CardBox {
-            SettingSwitch(
-                icon = Icons.Default.Cloud,
-                title = stringResource(R.string.cloud_master_title),
-                summary = stringResource(
-                    if (enabled) R.string.cloud_master_hint_on else R.string.cloud_master_hint_off
-                ),
-                checked = enabled,
-                onCheckedChange = { RelayController.setMasterEnabled(context, it) },
-            )
-        }
+        // The master switch lives in Settings (the Cloud / Room entry there is only shown while it
+        // is on), so it is not repeated here. Keep the notice as a fallback if the switch was
+        // turned off while this screen was still on the back stack.
         if (!enabled) {
             CardBox { Hint(stringResource(R.string.cloud_off_hint)) }
             return@PreferenceScreen

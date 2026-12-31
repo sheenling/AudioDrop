@@ -27,6 +27,7 @@ package io.github.mkckr0.audio_share_app.inject
 import android.content.Context
 import android.content.pm.PackageManager
 import android.util.Log
+import io.github.mkckr0.audio_share_app.R
 import java.lang.reflect.Method
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -137,6 +138,7 @@ object InjectionChannel {
     private var starting = false
 
     suspend fun start(context: Context, channel: Channel): Result<Unit> = withContext(Dispatchers.IO) {
+        InjectText.init(context)
         // WAITING is the normal steady state (the writer flips READY to WAITING as soon as its
         // queue is empty, i.e. whenever the PC is not streaming), and isAttached covers the window
         // before the writer first runs. Only checking READY let a second tap launch a second
@@ -148,7 +150,9 @@ object InjectionChannel {
             return@withContext Result.success(Unit)
         }
         if (starting) {
-            return@withContext Result.failure(IllegalStateException("注入正在启动，请稍等"))
+            return@withContext Result.failure(
+                IllegalStateException(InjectText.get(R.string.inject_err_starting))
+            )
         }
         starting = true
         try {
@@ -172,7 +176,7 @@ object InjectionChannel {
         // The pairing (port discovery + code) is a separate, user-driven step; here we only connect.
         val session = WirelessAdb.openSession(context).getOrElse {
             throw IllegalStateException(
-                WirelessAdb.lastError ?: "还没有配对：请在上方先配对无线调试"
+                WirelessAdb.lastError ?: InjectText.get(R.string.inject_err_not_paired)
             )
         }
         try {
@@ -187,7 +191,7 @@ object InjectionChannel {
                 // out the full awaitReady timeout with only a generic message.
                 val detail = result.errorOutput.ifBlank { result.output }.trim()
                 throw IllegalStateException(
-                    "无法通过无线 ADB 启动注入（exit=${result.exitCode}）" +
+                    InjectText.get(R.string.inject_err_wireless_exit, result.exitCode) +
                         if (detail.isEmpty()) "" else ": $detail"
                 )
             }
@@ -198,7 +202,7 @@ object InjectionChannel {
 
     private suspend fun startShizuku(context: Context) {
         if (!isShizukuAvailable()) {
-            throw IllegalStateException("Shizuku 没在运行：请先打开 Shizuku 应用")
+            throw IllegalStateException(InjectText.get(R.string.inject_err_shizuku_not_running))
         }
         if (!isShizukuGranted()) {
             // Request and wait for the answer on the Shizuku popup. The old code threw at once, so
@@ -224,7 +228,7 @@ object InjectionChannel {
                 runCatching { rikka.shizuku.Shizuku.removeRequestPermissionResultListener(listener) }
             }
             if (!isShizukuGranted()) {
-                throw IllegalStateException("还没有授权 Shizuku：请在弹窗里点「允许」，然后重试")
+                throw IllegalStateException(InjectText.get(R.string.inject_err_shizuku_not_granted))
             }
         }
         val cmd = detachedInstrumentationCommand(context.packageName)
@@ -251,7 +255,7 @@ object InjectionChannel {
             arrayOf("su", "2000", "-c", cmd),
             arrayOf("su", "-c", cmd),
         )
-        var lastError = "su 不可用"
+        var lastError = InjectText.get(R.string.inject_err_su_unavailable)
         for (attempt in attempts) {
             Log.i(TAG, "root: ${attempt.joinToString(" ")}")
             val process = try {
@@ -259,7 +263,11 @@ object InjectionChannel {
             } catch (t: Throwable) {
                 // ProcessBuilder only throws when su cannot be executed at all (no binary,
                 // permission denied); a refusal by su itself arrives as an exit code below.
-                lastError = "无法执行 ${attempt[0]}: ${t.message ?: t.javaClass.simpleName}"
+                lastError = InjectText.get(
+                    R.string.inject_err_root_exec_failed,
+                    attempt[0],
+                    t.message ?: t.javaClass.simpleName,
+                )
                 continue
             }
             // The instrumentation is backgrounded, so su exits as soon as the shell has spawned
@@ -295,14 +303,14 @@ object InjectionChannel {
             val text = synchronized(out) { out.toString().trim() }
             if (text.isNotEmpty()) Log.i(TAG, "root: su output: $text")
             if (exit[0] == 0) return
-            lastError = text.ifBlank { "su 退出码 ${exit[0]}" }
+            lastError = text.ifBlank { InjectText.get(R.string.inject_err_root_exit_code, exit[0]) }
             if (aliveMs >= 2_000) {
                 Log.w(TAG, "root: su exited ${exit[0]} after ${aliveMs} ms (prompt denied?): $lastError")
-                throw IllegalStateException("root 启动失败: $lastError")
+                throw IllegalStateException(InjectText.get(R.string.inject_err_root_failed, lastError))
             }
             Log.w(TAG, "root: ${attempt.joinToString(" ")} failed ($lastError); trying the next form")
         }
-        throw IllegalStateException("root 启动失败: $lastError")
+        throw IllegalStateException(InjectText.get(R.string.inject_err_root_failed, lastError))
     }
 
     /**
@@ -319,8 +327,11 @@ object InjectionChannel {
         )
         m.isAccessible = true
         val any = m.invoke(null, command, null, null)
-            ?: throw IllegalStateException("Shizuku.newProcess 返回空")
-        return any as? Process ?: throw IllegalStateException("Shizuku.newProcess 返回了 ${any.javaClass.name}")
+            ?: throw IllegalStateException(InjectText.get(R.string.inject_err_shizuku_null))
+        return any as? Process
+            ?: throw IllegalStateException(
+                InjectText.get(R.string.inject_err_shizuku_type, any.javaClass.name)
+            )
     }
 
     /**
@@ -339,7 +350,7 @@ object InjectionChannel {
                 InjectRuntime.State.WAITING -> return
 
                 InjectRuntime.State.ERROR -> throw IllegalStateException(
-                    InjectRuntime.detail.ifBlank { "注入启动失败" }
+                    InjectRuntime.detail.ifBlank { InjectText.get(R.string.inject_err_start_failed) }
                 )
 
                 else -> Unit
@@ -347,6 +358,6 @@ object InjectionChannel {
             delay(200)
             waited += 200
         }
-        throw IllegalStateException("注入没有在限定时间内生效：请查看 logcat 标签 ADInject")
+        throw IllegalStateException(InjectText.get(R.string.inject_err_timeout))
     }
 }

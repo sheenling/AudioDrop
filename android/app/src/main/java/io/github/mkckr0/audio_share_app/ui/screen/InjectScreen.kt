@@ -328,6 +328,7 @@ fun InjectScreen() {
                     onClick = {
                         channel = Channel.WIRELESS
                         prefs.channel = channel.prefValue
+                        channelMessage = ""
                     },
                 )
                 ChannelOption(
@@ -343,6 +344,7 @@ fun InjectScreen() {
                     onClick = {
                         channel = Channel.SHIZUKU
                         prefs.channel = channel.prefValue
+                        channelMessage = ""
                     },
                 )
                 ChannelOption(
@@ -355,6 +357,7 @@ fun InjectScreen() {
                     onClick = {
                         channel = Channel.ROOT
                         prefs.channel = channel.prefValue
+                        channelMessage = ""
                     },
                 )
 
@@ -427,7 +430,15 @@ fun InjectScreen() {
                     enabled = !busy && !active && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(context.getString(if (busy) R.string.self_busy else R.string.action_enable))
+                    Text(
+                        context.getString(
+                            when {
+                                busy -> R.string.self_busy
+                                channel == Channel.WIRELESS -> R.string.action_enable
+                                else -> R.string.action_enable_now
+                            }
+                        )
+                    )
                 }
 
                 if (progress.isNotEmpty()) {

@@ -642,7 +642,7 @@ class RelayService : Service() {
                             )
                         }
                         if (record == null) {
-                            RelayController.onPublishResult(false, 0, "Microphone unavailable (${MicCapture.lastError ?: "unknown"})")
+                            RelayController.onPublishResult(false, 0, "Phone microphone unavailable (${MicCapture.lastError ?: "unknown"})")
                             return@launch
                         }
                         handedOff = requestPublishWithRecord(gen, epoch, c, record, MicCapture.actualChannels, source)
@@ -663,7 +663,7 @@ class RelayService : Service() {
                         }
                         record = withContext(Dispatchers.IO) { PlaybackCapture.open(appContext, proj) }
                         if (record == null) {
-                            RelayController.onPublishResult(false, 0, "Device audio unavailable (${PlaybackCapture.lastError ?: "unknown"})")
+                            RelayController.onPublishResult(false, 0, "Phone output unavailable (${PlaybackCapture.lastError ?: "unknown"})")
                             return@launch
                         }
                         muteSpeakerForDevicePublish()

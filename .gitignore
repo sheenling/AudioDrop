@@ -10,6 +10,9 @@ desktop/macos/vcpkg_installed/
 desktop/vcpkg_download/
 desktop/package/
 desktop/installer/bundle/audiodrop.exe
+android/app/src/main/jniLibs/
+relay/build/
+relay/bin/
 
 # --- secrets: signing keys never go to the repo ---
 android/keystore.properties

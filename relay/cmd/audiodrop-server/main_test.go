@@ -26,10 +26,10 @@ func runCmd(t *testing.T, args ...string) (int, string, string) {
 
 func TestVersionCommand(t *testing.T) {
 	code, out, errOut := runCmd(t, "version")
-	if code != 0 || out != "0.3.0\n" || errOut != "" {
+	if code != 0 || out != "0.3.1\n" || errOut != "" {
 		t.Fatalf("version: code=%d out=%q err=%q", code, out, errOut)
 	}
-	if version.Version != "0.3.0" {
+	if version.Version != "0.3.1" {
 		t.Fatalf("version constant = %q", version.Version)
 	}
 	// Unknown subcommand and missing args exit 2.

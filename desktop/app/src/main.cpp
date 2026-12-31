@@ -217,6 +217,10 @@ struct ActiveSession {
 };
 static ActiveSession g_active;
 
+// Set when a Receive slider changes; flushed by draw_ui once the mouse is released so a drag
+// does not rewrite settings.ini every frame.
+static bool g_uplink_dirty = false;
+
 // Settings strings (host name, pairing code) come from settings.ini and text fields: trim ASCII
 // whitespace and cap the length so a stray newline or megabyte of text never reaches the wire.
 static std::string trim_cap_ascii(const std::string& s, size_t max_len)
@@ -261,7 +265,7 @@ static std::wstring tw(const char* utf8)
 #endif
 
 // Shown in the sidebar and the About card; kept in one place so the two can never drift.
-static const char* const kAppVersion = "0.3.0";
+static const char* const kAppVersion = "0.3.1";
 // The releases page is the one "where do I get updates" answer the app gives.
 #ifdef _WIN32
 static const wchar_t* const kReleasesUrl = L"https://github.com/sheenling/AudioDrop/releases";
@@ -555,6 +559,10 @@ static void load_config()
         }
     }
     // Page 5 is Direct (always present); page 6 is Cloud and only exists while its master toggle is on.
+    // Page 2 used to be Link, which is now folded into Status.
+    if (g_set.page == 2) {
+        g_set.page = 0;
+    }
     if (g_set.page > 6 || (g_set.page == 6 && !g_set.cloud_relay_enabled)) {
         g_set.page = 0;
     }
@@ -1742,7 +1750,7 @@ static void muted(const char* text)
 }
 
 // Bullet + wrapped text. ImGui::BulletText() measures its label with wrapping disabled
-// (imgui_widgets.cpp: CalcTextSize(text, false)), so the long bullets on the Link page ran past
+// (imgui_widgets.cpp: CalcTextSize(text, false)), so the long bullets on the Status page ran past
 // the card's right edge and were clipped mid-character. Bullet() ends with SameLine(), so the
 // wrapped text starts right after the dot and wraps at the card edge.
 static void bullet_wrapped(const std::string& text)
@@ -1958,9 +1966,8 @@ static void draw_publish_card(const char* card_id, const char* title, const char
     {
         char kind_line[220];
         snprintf(kind_line, sizeof(kind_line),
-                 T("发布来源：发送页的现有采集（source_kind = \"%s\"，采集来源：%s）。",
-                   "Publish source: the existing Send page capture (source_kind = \"%s\", capture: %s)."),
-                 cloud_source_kind().c_str(),
+                 T("发布来源：本页上方选择的采集（%s）。",
+                   "Publish source: the capture selected above on this page (%s)."),
                  g_set.source_kind == 1 ? T("电脑输入 · 麦克风", AD_PC_LABEL " input · microphone")
                                         : T("电脑输出 · 系统声音", AD_PC_LABEL " output · system"));
         muted(kind_line);
@@ -1990,8 +1997,8 @@ static void draw_publish_card(const char* card_id, const char* title, const char
         }
         if (!capture_opus) {
             ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
-            ImGui::TextWrapped("%s", T("采集当前没有以 Opus 运行：请到「发送」页确认编码为 Opus，并停止后重新启动采集。",
-                                       "Capture is not running with Opus right now: make sure the Send page codec is Opus, then stop and start capture again."));
+            ImGui::TextWrapped("%s", T("采集当前没有以 Opus 运行：请确认上方「音频格式」的编码为 Opus，并停止后重新启动采集。",
+                                       "Capture is not running with Opus right now: make sure the codec above under Audio format is Opus, then stop and start capture again."));
             ImGui::PopStyleColor();
         }
     }
@@ -2010,78 +2017,25 @@ static void page_status()
     const int peers = g_net ? g_net->get_peer_count() : 0;
 
     card_begin("##status");
-    {
-        const ImVec2 origin = ImGui::GetCursorScreenPos();
-        const float avail = ImGui::GetContentRegionAvail().x;
-        const float btn_w = 132.0f * g_scale;
-        const float btn_h = 44.0f * g_scale;
-
-        ImGui::BeginGroup();
-        // Every line of this column wraps clear of the Start/Stop button.
-        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + avail - btn_w - sc(18));
-        ImGui::PushFont(g_font_h1);
-        // Amber dot when the socket is up but capture stopped: "running" would be a lie, "stopped"
-        // would hide that the port is still bound.
-        ImGui::PushStyleColor(ImGuiCol_Text, capture_dead ? kWarn : (running ? kGreen : kBorderHi));
-        ImGui::TextUnformatted("\u25CF");
-        ImGui::PopStyleColor();
-        ImGui::PopFont();
-        ImGui::SameLine(0, 10 * g_scale);
-        ImGui::PushFont(g_font_h1);
-        ImGui::TextUnformatted(capture_dead ? T("采集已中断", "Capture stopped")
-                                            : (running ? T("运行中", "Running") : T("未运行", "Stopped")));
-        ImGui::PopFont();
-
-        ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
-        // TextUnformatted, not TextWrapped: TextWrapped pushes its own wrap position (0 = window
-        // edge) and cancels the narrower one pushed above, which is what keeps the button clear.
-        char line[512];
-        if (capture_dead) {
-            ImGui::TextUnformatted(cap_err.c_str());
-        } else if (running) {
-            snprintf(line, sizeof(line), T("监听 %s:%d", "Listening on %s:%d"),
-                     dial_address().c_str(), display_port());
-            ImGui::TextUnformatted(line);
-        } else {
-            ImGui::TextUnformatted(T("选好音源和监听地址后点启动",
-                                     "Pick a source and a bind address, then start"));
-        }
-        ImGui::PopStyleColor();
-
-        ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
-        snprintf(line, sizeof(line), T("音源  %s", "Source  %s"), display_source_label().c_str());
-        ImGui::TextUnformatted(line);
-        ImGui::PopStyleColor();
-        ImGui::PopTextWrapPos();
-        ImGui::EndGroup();
-        const float text_bottom = ImGui::GetCursorScreenPos().y;
-
-        // Pin the button to the card's right edge using screen coordinates (SameLine(avail - w)
-        // is window-local and sat 20*g left of the edge), then reserve the whole row so the card
-        // grows to the taller of text and button.
-        ImGui::SetCursorScreenPos(ImVec2(origin.x + avail - btn_w, origin.y + 6.0f * g_scale));
-        if (capture_dead) {
-            // Capture died under a live socket; a plain Stop would leave nothing playing, so offer
-            // the one action that actually helps.
-            if (primary_button(T("重新启动", "Restart"), ImVec2(btn_w, btn_h))) {
-                server_stop();
-                server_start();
-            }
-        } else if (running) {
-            if (danger_button(T("停止", "Stop"), ImVec2(btn_w, btn_h))) {
-                server_stop();
-            }
-        } else {
-            if (primary_button(T("启动", "Start"), ImVec2(btn_w, btn_h))) {
-                server_start();
-            }
-        }
-        const float button_bottom = ImGui::GetCursorScreenPos().y;
-        const float row_h =
-            std::max(text_bottom, button_bottom) - origin.y - ImGui::GetStyle().ItemSpacing.y;
-        ImGui::SetCursorScreenPos(origin);
-        ImGui::Dummy(ImVec2(avail, std::max(0.0f, row_h)));
+    ImGui::PushFont(g_font_h1);
+    ImGui::PushStyleColor(ImGuiCol_Text, capture_dead ? kWarn : (running ? kGreen : kBorderHi));
+    ImGui::TextUnformatted("\u25CF");
+    ImGui::PopStyleColor();
+    ImGui::SameLine(0, 10 * g_scale);
+    ImGui::TextUnformatted(capture_dead ? T("采集已中断", "Capture stopped")
+                                        : (running ? T("运行中", "Running") : T("未运行", "Stopped")));
+    ImGui::PopFont();
+    ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+    if (capture_dead) {
+        ImGui::TextWrapped("%s", cap_err.c_str());
+    } else if (running) {
+        ImGui::TextWrapped(T("监听 %s:%d", "Listening on %s:%d"), dial_address().c_str(), display_port());
+    } else {
+        ImGui::TextWrapped("%s", T("选好音源和监听地址后，点左侧栏底部的「启动」。",
+                                   "Pick a source and a bind address, then press Start in the sidebar."));
     }
+    ImGui::TextWrapped(T("音源  %s", "Source  %s"), display_source_label().c_str());
+    ImGui::PopStyleColor();
     card_end();
 
     // three stats
@@ -2114,6 +2068,65 @@ static void page_status()
     }
     card_end();
 
+    // ---- bind address + port (the old Link page, folded in here)
+    card_begin("##bind");
+    card_title(T("监听地址", "Bind address"));
+    // The combo takes the row minus the port label and field, so at the 900 px window minimum the
+    // port input stays inside the card instead of hanging over its right border.
+    {
+        const float port_w = sc(120);
+        const float port_label_w = ImGui::CalcTextSize(T("端口", "Port")).x + sc(8);
+        ImGui::SetNextItemWidth(std::max(sc(180), ImGui::GetContentRegionAvail().x - port_w - port_label_w - sc(18)));
+        std::string host_label = g_set.host;
+        if (host_label.empty()) {
+            host_label = T("选择网卡", "Choose an adapter");
+        }
+        if (ImGui::BeginCombo("##host", host_label.c_str())) {
+            for (auto& a : g_addresses) {
+                if (ImGui::Selectable(a.c_str(), a == g_set.host)) {
+                    g_set.host = a;
+                }
+            }
+            if (ImGui::Selectable(T("127.0.0.1（仅本机/USB 反向）", "127.0.0.1 (local / adb reverse)"),
+                                  g_set.host == "127.0.0.1")) {
+                g_set.host = "127.0.0.1";
+            }
+            if (ImGui::Selectable(T("0.0.0.0（所有网卡）", "0.0.0.0 (all adapters)"), g_set.host == "0.0.0.0")) {
+                g_set.host = "0.0.0.0";
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine(0, sc(18));
+        ImGui::AlignTextToFramePadding();
+        muted(T("端口", "Port"));
+        ImGui::SameLine(0, sc(8));
+        ImGui::SetNextItemWidth(port_w);
+        if (ImGui::InputInt("##port", &g_set.port, 0, 0)) {
+            // Uplink listens on port + 2, so 65534/65535 would wrap to 0/1 and fail to bind.
+            g_set.port = std::clamp(g_set.port, 1, 65533);
+        }
+    }
+    ImGui::Dummy(ImVec2(0, 4));
+#ifdef __APPLE__
+    muted(T("手机端填电脑的局域网 IP + 这个端口。第一次运行 macOS 会询问是否允许 AudioDrop 接受传入连接，选“允许”。",
+            "On the phone, enter the Mac's LAN IP plus this port. The first run asks macOS whether "
+            "AudioDrop may accept incoming connections \u2014 allow it."));
+#else
+    muted(T("手机端填电脑的局域网 IP + 这个端口。第一次运行会弹 Windows 防火墙，选“允许”。",
+            "On the phone, enter the PC LAN IP plus this port. The first run asks for Windows "
+            "Firewall access \u2014 allow it."));
+#endif
+    if (running) {
+        ImGui::Dummy(ImVec2(0, 4));
+        ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+        ImGui::TextWrapped(T("服务正在运行，当前实际监听 %s:%d；在这里修改地址/端口后需「停止」再「启动」才生效，手机端请继续用下面显示的当前地址。",
+                             "The server is running and listening on %s:%d. Address/port changes here "
+                             "apply only after Stop then Start; keep using the current address below on the phone."),
+                           dial_address().c_str(), display_port());
+        ImGui::PopStyleColor();
+    }
+    card_end();
+
     card_begin("##addr");
     card_title(T("手机端填这个地址", "Type this address on the phone"));
     const std::string addr = dial_address();
@@ -2125,14 +2138,7 @@ static void page_status()
         std::string s = addr + ":" + std::to_string(display_port());
         ImGui::SetClipboardText(s.c_str());
     }
-    // The hint sits after the Copy button and is allowed to wrap under it: at the 900 px window
-    // minimum "Change the adapter on the Link page" ran past the card's right edge.
-    ImGui::SameLine(0, sc(14));
-    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
-    ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
-    ImGui::TextUnformatted(T("换网卡在「链路」页里选", "Change the adapter on the Link page"));
-    ImGui::PopStyleColor();
-    ImGui::PopTextWrapPos();
+    muted(T("换网卡或端口在上面的「监听地址」里改。", "Change the adapter or port under Bind address above."));
     card_end();
 
     if (!g_last_error.empty()) {
@@ -2144,6 +2150,36 @@ static void page_status()
                 "If the port is taken, pick another one or stop the other server first."));
         card_end();
     }
+
+    card_begin("##lanes");
+    card_title(T("三种连接方式", "Three ways to connect"));
+    bullet_wrapped(T("Wi-Fi：同一个路由器，最方便，延迟 50–150 ms。",
+                     "Wi-Fi: same router, easiest, 50\u2013150 ms latency."));
+    bullet_wrapped(T("USB 网络共享：手机开“USB 共享网络”，电脑多一个网卡，最稳。",
+                     "USB tethering: enable it on the phone, the " AD_PC_LABEL " gets another adapter, most stable."));
+    {
+        char adb[768];
+        const int p0 = display_port();
+        snprintf(adb, sizeof(adb),
+                 T("adb reverse：USB 调试转发，电脑→手机播放与手机→电脑发送都走 TCP。"
+                   "三端口都转发即可双向：adb reverse tcp:%d tcp:%d、"
+                   "adb reverse tcp:%d tcp:%d、adb reverse tcp:%d tcp:%d。"
+                   "旧版电脑不支持 %d 下行时只能手机→电脑。",
+                   "adb reverse: USB debugging forwards TCP, and now carries both directions "
+                   "(" AD_PC_LABEL " \u2192 phone playback and phone \u2192 " AD_PC_LABEL " send). "
+                   "Forward all three ports: adb reverse tcp:%d tcp:%d, adb reverse tcp:%d tcp:%d, "
+                   "adb reverse tcp:%d tcp:%d. An older " AD_PC_LABEL " without %d supports only "
+                   "phone \u2192 " AD_PC_LABEL "."),
+                 p0, p0, p0 + 1, p0 + 1, p0 + 2, p0 + 2, p0 + 1);
+        bullet_wrapped(adb);
+    }
+    ImGui::Dummy(ImVec2(0, 4));
+    muted(T("播放走系统混音器，延迟最大；注入还要再多 30–60 ms。想快就开手机设置的「低延迟模式」，"
+            "「抖动缓冲」保持默认 15 ms。不支持蓝牙传输。",
+            "Playback goes through the system mixer, which is the biggest delay; injection adds "
+            "another 30\u201360 ms. For the best latency turn on low-latency mode on the phone and "
+            "keep the jitter buffer at its default 15 ms. Bluetooth is not a supported transport."));
+    card_end();
 
     card_begin("##howto");
     card_title(T("手机端怎么用", "How the phone uses it"));
@@ -2423,120 +2459,43 @@ static void page_send()
     }
 #endif
 
+    // ---- publish this capture (cloud relay and Direct LAN both reuse it) ----------------------
+    if (g_set.cloud_relay_enabled) {
+        draw_publish_card(
+            "##cloud_publish", T("发布本机采集到云端", "Publish local capture to the cloud"),
+            T("发布本机采集到云端", "Publish local capture to the cloud"), &g_set.cloud_publish,
+            &g_cloud.publish_note, cloud_connection_busy(g_cloud_snap), g_cloud_snap.publishing,
+            g_cloud_snap.publish_in_flight, g_cloud_snap.own_stream_id, g_cloud_snap.last_publish_error,
+            T("已开启：连接中继后开始发布。", "On: publishing starts once the relay is connected."),
+            T("已发送发布请求，等待中继确认…", "Publish request sent, waiting for the relay..."),
+            T("尚未发布（等待中继或权限不足）。", "Not publishing yet (waiting for relay / grant)."),
+            T("开启云端发布不会自行启动采集：请用左侧栏底部的启动/停止控制采集；采集未运行或编码仍是 PCM 时没有 Opus 帧可发。",
+              "Turning cloud publish on does not start capture by itself: use Start/Stop at the bottom of the sidebar. While capture is stopped or still encodes PCM there are no Opus frames to send."),
+            cloud_apply_publish);
+    }
+    {
+        const auto d_mode = g_direct_snap.mode;
+        const auto d_st = g_direct_snap.state;
+        const bool direct_connected =
+            d_st == direct::direct_peer::state_t::connected &&
+            (d_mode == direct::direct_peer::mode_t::host || d_mode == direct::direct_peer::mode_t::guest);
+        draw_publish_card(
+            "##direct_publish", T("发布本机采集（给对端收听）", "Publish local capture (for the peer to listen)"),
+            T("发布本机采集（给对端收听）", "Publish local capture to the peer"), &g_set.direct_publish,
+            &g_direct_ui.publish_note, direct_connected, g_direct_snap.publishing,
+            g_direct_snap.publish_in_flight, g_direct_snap.own_stream_id, g_direct_snap.last_publish_error,
+            T("已开启：与对端连接后开始发布。", "On: publishing starts once a peer is connected."),
+            T("已发送发布请求，等待对端确认…", "Publish request sent, waiting for the peer..."),
+            T("尚未发布（等待对端连接）。", "Not publishing yet (waiting for the peer)."),
+            T("开启直连发布不会自行启动采集：请用左侧栏底部的启动/停止控制采集；采集未运行或编码仍是 PCM 时没有 Opus 帧可发。",
+              "Turning direct publish on does not start capture by itself: use Start/Stop at the bottom of the sidebar. While capture is stopped or still encodes PCM there are no Opus frames to send."),
+            direct_apply_publish);
+    }
+
     if (is_running()) {
         ImGui::Dummy(ImVec2(0, 4));
         muted(T("修改需要停止后重新启动才生效。", "Changes apply after you stop and start again."));
     }
-}
-
-static void page_link()
-{
-    page_header(T("链路", "Link"), T("监听地址和端口，三个方向共用同一条链路。",
-                                     "Bind address and port; all directions share this one link."));
-
-    card_begin("##bind");
-    card_title(T("监听地址", "Bind address"));
-    // The combo takes the row minus the port label and field, so at the 900 px window minimum the
-    // port input stays inside the card instead of hanging over its right border.
-    const float port_w = sc(120);
-    const float port_label_w = ImGui::CalcTextSize(T("端口", "Port")).x + sc(8);
-    ImGui::SetNextItemWidth(std::max(sc(180), ImGui::GetContentRegionAvail().x - port_w - port_label_w - sc(18)));
-    std::string host_label = g_set.host;
-    if (host_label.empty()) {
-        host_label = T("选择网卡", "Choose an adapter");
-    }
-    if (ImGui::BeginCombo("##host", host_label.c_str())) {
-        for (auto& a : g_addresses) {
-            if (ImGui::Selectable(a.c_str(), a == g_set.host)) {
-                g_set.host = a;
-            }
-        }
-        if (ImGui::Selectable(T("127.0.0.1（仅本机/USB 反向）", "127.0.0.1 (local / adb reverse)"),
-                              g_set.host == "127.0.0.1")) {
-            g_set.host = "127.0.0.1";
-        }
-        if (ImGui::Selectable(T("0.0.0.0（所有网卡）", "0.0.0.0 (all adapters)"), g_set.host == "0.0.0.0")) {
-            g_set.host = "0.0.0.0";
-        }
-        ImGui::EndCombo();
-    }
-    ImGui::SameLine(0, sc(18));
-    ImGui::AlignTextToFramePadding();
-    muted(T("端口", "Port"));
-    ImGui::SameLine(0, sc(8));
-    ImGui::SetNextItemWidth(port_w);
-    if (ImGui::InputInt("##port", &g_set.port, 0, 0)) {
-        // Uplink listens on port + 2, so 65534/65535 would wrap to 0/1 and fail to bind.
-        g_set.port = std::clamp(g_set.port, 1, 65533);
-    }
-    ImGui::Dummy(ImVec2(0, 4));
-#ifdef __APPLE__
-    muted(T("手机端填电脑的局域网 IP + 这个端口。第一次运行 macOS 会询问是否允许 AudioDrop 接受传入连接，选“允许”。",
-            "On the phone, enter the Mac's LAN IP plus this port. The first run asks macOS whether "
-            "AudioDrop may accept incoming connections \u2014 allow it."));
-#else
-    muted(T("手机端填电脑的局域网 IP + 这个端口。第一次运行会弹 Windows 防火墙，选“允许”。",
-            "On the phone, enter the PC LAN IP plus this port. The first run asks for Windows "
-            "Firewall access \u2014 allow it."));
-#endif
-
-    ImGui::Dummy(ImVec2(0, 10 * g_scale));
-    // The address gets the big display on the Status page; here one "type this" line suffices so the two cards don't look identical.
-    const std::string addr = dial_address();
-    ImGui::AlignTextToFramePadding();
-    muted(T("手机端填：", "On the phone:"));
-    ImGui::SameLine(0, sc(8));
-    ImGui::Text("%s:%d", addr.empty() ? T("电脑的局域网 IP", AD_PC_LABEL " LAN IP") : addr.c_str(), display_port());
-    ImGui::SameLine(0, sc(12));
-    // A normal Button, not SmallButton: SmallButton drops FramePadding.y to 0, which made this the
-    // only ~20 px control on a page otherwise built from 32 px ones, and it did not line up with
-    // the address text next to it.
-    if (ImGui::Button(T("复制##addr", "Copy##addr"), ImVec2(button_width(T("复制", "Copy")), sc(32)))) {
-        std::string s = addr + ":" + std::to_string(display_port());
-        ImGui::SetClipboardText(s.c_str());
-    }
-    if (is_running()) {
-        ImGui::Dummy(ImVec2(0, 4));
-        ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
-        ImGui::TextWrapped(T("服务正在运行，当前实际监听 %s:%d；在这里修改地址/端口后需「停止」再「启动」才生效，手机端请继续用上面显示的当前地址。",
-                             "The server is running and listening on %s:%d. Address/port changes here "
-                             "apply only after Stop then Start; keep using the current address above on the phone."),
-                           dial_address().c_str(), display_port());
-        ImGui::PopStyleColor();
-    }
-    card_end();
-
-    card_begin("##lanes");
-    card_title(T("三种连接方式", "Three ways to connect"));
-    // bullet_wrapped, not BulletText: BulletText measures the label without wrapping, so the long
-    // adb reverse bullet was cut off at the card border instead of flowing onto a second line.
-    bullet_wrapped(T("Wi-Fi：同一个路由器，最方便，延迟 50–150 ms。",
-                     "Wi-Fi: same router, easiest, 50\u2013150 ms latency."));
-    bullet_wrapped(T("USB 网络共享：手机开“USB 共享网络”，电脑多一个网卡，最稳。",
-                     "USB tethering: enable it on the phone, the " AD_PC_LABEL " gets another adapter, most stable."));
-    {
-        char adb[768];
-        const int p0 = display_port();
-        snprintf(adb, sizeof(adb),
-                 T("adb reverse：USB 调试转发，电脑→手机播放与手机→电脑发送都走 TCP。"
-                   "三端口都转发即可双向：adb reverse tcp:%d tcp:%d、"
-                   "adb reverse tcp:%d tcp:%d、adb reverse tcp:%d tcp:%d。"
-                   "旧版电脑不支持 %d 下行时只能手机→电脑。",
-                   "adb reverse: USB debugging forwards TCP, and now carries both directions "
-                   "(" AD_PC_LABEL " \u2192 phone playback and phone \u2192 " AD_PC_LABEL " send). "
-                   "Forward all three ports: adb reverse tcp:%d tcp:%d, adb reverse tcp:%d tcp:%d, "
-                   "adb reverse tcp:%d tcp:%d. An older " AD_PC_LABEL " without %d supports only "
-                   "phone \u2192 " AD_PC_LABEL "."),
-                 p0, p0, p0 + 1, p0 + 1, p0 + 2, p0 + 2, p0 + 1);
-        bullet_wrapped(adb);
-    }
-    ImGui::Dummy(ImVec2(0, 4));
-    muted(T("播放走系统混音器，延迟最大；注入还要再多 30–60 ms。想快就开手机设置的「低延迟模式」，"
-            "「抖动缓冲」保持默认 15 ms。不支持蓝牙传输。",
-            "Playback goes through the system mixer, which is the biggest delay; injection adds "
-            "another 30\u201360 ms. For the best latency turn on low-latency mode on the phone and "
-            "keep the jitter buffer at its default 15 ms. Bluetooth is not a supported transport."));
-    card_end();
 }
 
 // ---------------------------------------------------------------- send page (phone -> PC)
@@ -2707,17 +2666,24 @@ static void uplink_lane_controls(
     ImGui::TextUnformatted(T("音量", "Volume"));
     ImGui::PopStyleColor();
     ImGui::SameLine(label_x + label_w);
-    if (percent_slider(vol_id, volume_pct, 0, 200) && g_net) {
-        // Applies to the renderer that is already running; no restart needed.
-        g_net->set_uplink_volume(source, *volume_pct / 100.0f);
+    if (percent_slider(vol_id, volume_pct, 0, 200)) {
+        // Applies to the renderer that is already running; no restart needed. Persisted once the
+        // drag ends (draw_ui flushes g_uplink_dirty) so a drag does not rewrite settings.ini per frame.
+        g_uplink_dirty = true;
+        if (g_net) {
+            g_net->set_uplink_volume(source, *volume_pct / 100.0f);
+        }
     }
 
     ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
     ImGui::TextUnformatted(T("增益", "Gain"));
     ImGui::PopStyleColor();
     ImGui::SameLine(label_x + label_w);
-    if (percent_slider(gain_id, gain_pct, 0, 300) && g_net) {
-        g_net->set_uplink_gain(source, *gain_pct / 100.0f);
+    if (percent_slider(gain_id, gain_pct, 0, 300)) {
+        g_uplink_dirty = true;
+        if (g_net) {
+            g_net->set_uplink_gain(source, *gain_pct / 100.0f);
+        }
     }
 }
 
@@ -3027,19 +2993,6 @@ static void page_cloud()
         draw_mixer_status(g_cloud_mix, g_mixer.get());
     }
     card_end();
-
-    // ---- publish local capture ------------------------------------------------
-    draw_publish_card(
-        "##cloud_publish", T("发布本机采集到云端", "Publish local capture to the cloud"),
-        T("发布本机采集到云端", "Publish local capture to the cloud"), &g_set.cloud_publish,
-        &g_cloud.publish_note, busy, g_cloud_snap.publishing, g_cloud_snap.publish_in_flight,
-        g_cloud_snap.own_stream_id, g_cloud_snap.last_publish_error,
-        T("已开启：连接中继后开始发布。", "On: publishing starts once the relay is connected."),
-        T("已发送发布请求，等待中继确认…", "Publish request sent, waiting for the relay..."),
-        T("尚未发布（等待中继或权限不足）。", "Not publishing yet (waiting for relay / grant)."),
-        T("开启云端发布不会自行启动采集：请用「状态」页的启动/停止控制现有采集；采集未运行或编码仍是 PCM 时没有 Opus 帧可发。",
-          "Turning cloud publish on does not start capture by itself: use Start/Stop on the Status page. While capture is stopped or still encodes PCM there are no Opus frames to send."),
-        cloud_apply_publish);
 }
 
 // ---------------------------------------------------------------- direct page (ADP/1)
@@ -3091,8 +3044,6 @@ static void page_direct()
     const bool guest_active = mode == dp::mode_t::guest &&
                               (st == dp::state_t::connecting || st == dp::state_t::authenticating ||
                                st == dp::state_t::connected);
-    const bool connected = st == dp::state_t::connected && (host_active || guest_active);
-
     // ---- host card ------------------------------------------------------------------------
     card_begin("##direct_host");
     card_title(T("主机（本机监听，等待对端加入）", "Host (listen on this device)"));
@@ -3350,19 +3301,6 @@ static void page_direct()
             "Direct LAN is plaintext on the local network (no encryption): the pairing code only gates joining "
             "and does not stop eavesdropping on the same network. Do not use it on an untrusted network."));
     card_end();
-
-    // ---- publish card ---------------------------------------------------------------------
-    draw_publish_card(
-        "##direct_publish", T("发布本机采集（给对端收听）", "Publish local capture (for the peer to listen)"),
-        T("发布本机采集（给对端收听）", "Publish local capture to the peer"), &g_set.direct_publish,
-        &g_direct_ui.publish_note, connected, snap.publishing, snap.publish_in_flight, snap.own_stream_id,
-        snap.last_publish_error,
-        T("已开启：与对端连接后开始发布。", "On: publishing starts once a peer is connected."),
-        T("已发送发布请求，等待对端确认…", "Publish request sent, waiting for the peer..."),
-        T("尚未发布（等待对端连接）。", "Not publishing yet (waiting for the peer)."),
-        T("开启直连发布不会自行启动采集：请用「状态」页的启动/停止控制现有采集；采集未运行或编码仍是 PCM 时没有 Opus 帧可发。",
-          "Turning direct publish on does not start capture by itself: use Start/Stop on the Status page. While capture is stopped or still encodes PCM there are no Opus frames to send."),
-        direct_apply_publish);
 }
 
 static void page_settings()
@@ -3499,7 +3437,9 @@ static void page_settings()
 static void draw_ui()
 {
     // Page 5 is Direct (always present); page 6 is Cloud and only exists while its master toggle is on.
-    if (g_set.page < 0 || g_set.page > 6 || (g_set.page == 6 && !g_set.cloud_relay_enabled)) {
+    // Page 2 was the old Link page and now maps to Status.
+    if (g_set.page < 0 || g_set.page > 6 || g_set.page == 2 ||
+        (g_set.page == 6 && !g_set.cloud_relay_enabled)) {
         g_set.page = 0;
     }
     ImGuiIO& io = ImGui::GetIO();
@@ -3533,28 +3473,61 @@ static void draw_ui()
     ImGui::Dummy(ImVec2(0, 22 * g_scale));
 
     // Named from the PC's side: the PC "sends" audio to the phone and "receives" audio from it.
-    // Source and Link stay separate pages — they configure different things, and merging them hid
-    // where the bind address lived.
-    const char* nav[] = { T("状态", "Status"), T("发送", "Send"), T("链路", "Link"),
-                          T("接收", "Receive"), T("设置", "Settings"), T("直连", "Direct"),
-                          T("云端", "Cloud") };
-    const int nav_count = g_set.cloud_relay_enabled ? 7 : 6;
+    // The sidebar order is the reading order; page ids stay stable because settings.ini stores them.
+    struct NavEntry {
+        const char* label;
+        int page;
+    };
+    const NavEntry nav[] = {
+        { T("状态", "Status"), 0 },
+        { T("发送", "Send"), 1 },
+        { T("接收", "Receive"), 3 },
+        { T("直连", "Direct"), 5 },
+        { T("云端", "Cloud"), 6 },
+        { T("设置", "Settings"), 4 },
+    };
+    const int nav_count = g_set.cloud_relay_enabled ? 6 : 5;
     for (int i = 0; i < nav_count; i++) {
-        if (nav_item(nav[i], g_set.page == i)) {
-            g_set.page = i;
+        if (nav_item(nav[i].label, g_set.page == nav[i].page)) {
+            g_set.page = nav[i].page;
         }
     }
 
-    // bottom status in sidebar
-    ImGui::SetCursorPosY(ImGui::GetWindowHeight() - ImGui::GetStyle().WindowPadding.y - 46 * g_scale);
-    ImGui::PushStyleColor(ImGuiCol_Text, is_running() ? kGreen : kDim);
-    ImGui::TextUnformatted("\u25CF");
-    ImGui::PopStyleColor();
-    ImGui::SameLine(0, 7 * g_scale);
-    muted(is_running() ? T("服务运行中", "Server running") : T("服务已停止", "Server stopped"));
-    ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
-    ImGui::Text("v%s", kAppVersion);
-    ImGui::PopStyleColor();
+    // bottom: global Start/Stop (so any page can start or stop capture) + status line + version.
+    {
+        const float line_h = ImGui::GetTextLineHeightWithSpacing();
+        const float btn_h = 34.0f * g_scale;
+        const float block_h = btn_h + 10 * g_scale + line_h * 2 + 2 * g_scale;
+        const float target_y = ImGui::GetWindowHeight() - ImGui::GetStyle().WindowPadding.y - block_h;
+        if (ImGui::GetCursorPosY() < target_y) {
+            ImGui::SetCursorPosY(target_y);
+        }
+        const float full_w = ImGui::GetContentRegionAvail().x;
+        const bool running = is_running();
+        const bool capture_dead = running && !capture_error().empty();
+        if (capture_dead) {
+            if (primary_button(T("重新启动", "Restart"), ImVec2(full_w, btn_h))) {
+                server_stop();
+                server_start();
+            }
+        } else if (running) {
+            if (danger_button(T("停止", "Stop"), ImVec2(full_w, btn_h))) {
+                server_stop();
+            }
+        } else {
+            if (primary_button(T("启动", "Start"), ImVec2(full_w, btn_h))) {
+                server_start();
+            }
+        }
+        ImGui::PushStyleColor(ImGuiCol_Text, running ? kGreen : kDim);
+        ImGui::TextUnformatted("\u25CF");
+        ImGui::PopStyleColor();
+        ImGui::SameLine(0, 7 * g_scale);
+        muted(running ? T("服务运行中", "Server running") : T("服务已停止", "Server stopped"));
+        ImGui::PushStyleColor(ImGuiCol_Text, kMuted);
+        ImGui::Text("v%s", kAppVersion);
+        ImGui::PopStyleColor();
+    }
 
     ImGui::EndChild();
     ImGui::PopStyleVar();
@@ -3575,7 +3548,7 @@ static void draw_ui()
     switch (g_set.page) {
     case 0: page_status(); break;
     case 1: page_send(); break;
-    case 2: page_link(); break;
+    case 2: page_status(); break; // retired Link page
     case 3: page_receive(); break;
     case 4: page_settings(); break;
     case 5: page_direct(); break;
@@ -3592,6 +3565,12 @@ static void draw_ui()
     ImGui::EndChild();
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
+
+    // A Receive volume/gain drag marks g_uplink_dirty; write settings.ini once the drag ends.
+    if (g_uplink_dirty && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        g_uplink_dirty = false;
+        save_config();
+    }
 
     ImGui::End();
 }

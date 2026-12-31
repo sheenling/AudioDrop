@@ -18,6 +18,11 @@ same UI and wire protocol. The Android app is Jetpack Compose. Virtual-mic
 injection on Android 12+ works through wireless ADB, Shizuku or root — plain
 playback needs none of them.
 
+**Source version:** the current source tree is **0.3.1** — not yet released
+(the latest published release and the downloads below are **0.3.0**; no
+`v0.3.1` tag exists yet). A build from this source reports 0.3.1 (Android
+`versionCode 3020`).
+
 ## What's new in 0.3.0
 
 - **AudioDrop Relay (optional cloud relay)** — desktop and Android join a
@@ -40,7 +45,7 @@ existing modes are unchanged.
 | | |
 |---|---|
 | Three receive modes | 外放 (speaker/headphones), 麦克风 (virtual mic for other apps), 外放 + 注入 (both) |
-| Two send lanes | 本机麦克风 (real microphone) and 本机外放 (other apps' playback, Android 10+); either or both |
+| Two send lanes | 手机麦克风 (Phone microphone — the real microphone) and 手机输出声 (Phone output — other apps' playback, Android 10+); either or both |
 | Two wire protocols | PCM v2 (default; 14-byte header, jitter buffer + PLC, closed-loop drift control) and PCM v1 legacy (selected on the PC; applies on the next connection) |
 | Audio formats | 48 kHz stereo over the wire; 16-bit default (zero-conversion on the phone), 8-bit low-bandwidth and 24/32-bit/float debug/compat modes; 7.5 ms default frames (5 ms optional; high bit depths auto-fit to stay inside one UDP datagram) |
 | Optional Opus | PC-selected (PCM / Opus, applies after Stop → Start); 10 ms frames; the phone decodes to 16-bit PCM into the same jitter buffer |
@@ -58,7 +63,7 @@ existing modes are unchanged.
 |---|---|
 | Windows | 10 / 11, 64-bit. The installer is per-user (no admin). A machine without the VC++ 2015-2022 redistributable needs it installed. |
 | macOS | 12.0+ (Monterey or newer); system-sound capture needs 13+. The shipped `x64` DMG is for Intel Macs — on Apple Silicon run it through Rosetta 2 or build the native `arm64` app with `desktop/build-macos.sh`. See [docs/macos.md](docs/macos.md). |
-| Android | 7.0+ (API 24). 麦克风 injection: Android 12+. 本机外放 capture: Android 10+. |
+| Android | 7.0+ (API 24). 麦克风 injection: Android 12+. 手机输出声 capture: Android 10+. |
 | Network | Same LAN, Wi-Fi or USB tethering (or `adb reverse`). Nothing is exposed to the internet — but see the trusted-network note under [Notes](#notes). |
 
 ## Download
@@ -73,6 +78,8 @@ existing modes are unchanged.
 | `AudioDrop-server-linux-arm64.zip` | offline Linux arm64 relay server package — version 0.3.0 |
 
 All are attached to [Releases](https://github.com/sheenling/AudioDrop/releases).
+These are the latest released **0.3.0** builds; the source tree is 0.3.1
+(see above), not yet released.
 
 ## Quick start
 
@@ -81,15 +88,17 @@ All are attached to [Releases](https://github.com/sheenling/AudioDrop/releases).
    to Applications and launch it, allowing the microphone / Screen & System Audio
    Recording and incoming-connection (local network) prompts when asked (see the macOS notes
    below if Gatekeeper blocks a downloaded copy). The 状态 page shows the address
-   to type on the phone.
+   to type on the phone; press 启动 / Start at the bottom of the sidebar to start
+   streaming (every page shares that button, or turn on 设置 → 打开程序后自动开始).
 2. **Phone** — install the APK, enter that address and port `42730`, tap 连接.
 3. **Pick a receive mode** on 首页 and turn the 接收 switch on:
    - 外放 — the phone plays the PC's audio.
    - 麦克风 — the PC's audio is injected into selected apps as a microphone
      (set up the 注入 tab first; Android 12+).
    - 外放 + 注入 — both at once.
-4. **Send the phone's audio back** with the 发送 card: 本机麦克风, 本机外放, or
-   两个都发. Pick the PC's output device on the 接收 page.
+4. **Send the phone's audio back** with the 发送 card: 手机麦克风 (Phone
+   microphone), 手机输出声 (Phone output), or 两个都发. Pick the PC's output
+   device on the 接收 page.
 
 The two directions are independent: receiving does not require sending, and
 vice versa.
@@ -108,8 +117,8 @@ Opus target and applies on the next connection.
 | 外放 | plays the PC's audio on the speaker or headphones | — |
 | 麦克风 | hands the PC's audio to other apps as a fake microphone (voice messages and recorders see it as a real mic) | Android 12+, the 注入 tab set up, all recorders or a chosen target list |
 | 外放 + 注入 | plays and injects the same audio at once | same as 麦克风 |
-| 本机麦克风 (send) | streams the phone's real microphone to the PC | microphone permission |
-| 本机外放 (send) | streams other apps' playback to the PC | Android 10+, screen-capture consent |
+| 手机麦克风 / Phone microphone (send) | streams the phone's real microphone to the PC | microphone permission |
+| 手机输出声 / Phone output (send) | streams other apps' playback to the PC | Android 10+, screen-capture consent |
 
 注入增益 (what injected apps record) and 外放音量 (speaker level) are separate
 sliders on 首页 and do not follow the phone's volume keys.
@@ -163,9 +172,11 @@ in 设置 — otherwise set the PC to `48000 Hz`.
   addresses (including 169.254.x.x for a direct Ethernet cable), the port
   (default 42740) and a fresh 6-digit pairing code; the other enters an
   address, the port and the code and taps Connect. Both sides can publish
-  (desktop: tick "Publish local capture" and run the Send-page capture with
-  codec Opus; Android: Off / Microphone / Device audio) and automatically play
-  the peer's stream. No server and no cloud; plaintext on the local network.
+  (desktop: tick the publish card on the 发送 / Send page and start capture
+  with 启动 at the bottom of the sidebar — ticking it switches the capture codec
+  to Opus; Android: 关闭 / 手机麦克风 / 手机输出声 = Off / Phone microphone /
+  Phone output) and automatically play the peer's stream. No server and no
+  cloud; plaintext on the local network.
 - **Trusted local networks only** for the LAN modes. The LAN wire protocol is
   plaintext with no authentication or encryption: any device on the same
   network that can reach the port can connect, play the PC's audio and send
@@ -180,9 +191,9 @@ in 设置 — otherwise set the PC to `48000 Hz`.
 - **Bluetooth is not a supported transport** — link over Wi-Fi, USB tethering or
   `adb reverse`. Bluetooth SCO microphones are not captured; built-in, wired and
   USB microphones are.
-- 本机外放 uses the screen-capture consent dialog. Calls cannot be captured and
-  apps may opt out; 设置 → 扫描应用的外放捕获支持 lists the apps whose audio
-  cannot be captured.
+- 手机输出声 (Phone output) uses the screen-capture consent dialog. Calls
+  cannot be captured and apps may opt out; 设置 → 扫描应用的手机输出声捕获支持
+  lists the apps whose audio cannot be captured.
 - Android 14+ only allows starting microphone capture from the app itself, not
   from the floating ball.
 - USB tethering works and is the most stable link. `adb reverse` forwards TCP

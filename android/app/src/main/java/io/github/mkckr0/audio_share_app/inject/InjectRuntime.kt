@@ -14,6 +14,7 @@ package io.github.mkckr0.audio_share_app.inject
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.util.Log
+import io.github.mkckr0.audio_share_app.R
 import io.github.mkckr0.audio_share_app.audio.Dsp
 import io.github.mkckr0.audio_share_app.audio.MicCapture
 import java.nio.ByteBuffer
@@ -197,11 +198,11 @@ object InjectRuntime {
         // Sample-rate check: resampling on (default) rejects only invalid rates, feed() converts the
         // rest to 48 kHz; off = old behavior, 48 kHz only, everything else errors out.
         if (!resampleEnabled && sampleRate != 48_000) {
-            fail("注入需要 48 kHz（重采样已在设置里关闭）；PC 正在发送 $sampleRate Hz，请把电脑端采样率改成 48000")
+            fail(InjectText.get(R.string.inject_err_resample_off_rate, sampleRate))
             return false
         }
         if (!Pcm.Resampler().canHandle(sampleRate)) {
-            fail("采样率 ${sampleRate}Hz 无法用于注入（支持 4–192 kHz）")
+            fail(InjectText.get(R.string.inject_err_rate_unsupported, sampleRate))
             return false
         }
         this.track = track
@@ -213,8 +214,22 @@ object InjectRuntime {
         stopRequested = false
         queue.clear()
         state = State.READY
-        detail = "policy registered"
-        track.play()
+        detail = InjectText.get(R.string.inject_detail_policy_registered)
+        try {
+            track.play()
+        } catch (t: Throwable) {
+            // Roll back to an unowned runtime: the caller's `false` path unregisters the policy and
+            // releases the track. Leaving track / running / READY set made the instrumentation's
+            // top-level catch report the stale detail ("Policy registered") as the failure reason
+            // and skip that unregister path.
+            this.track = null
+            this.stopAction = null
+            running = false
+            state = State.IDLE
+            detail = ""
+            fail(t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName)
+            return false
+        }
         // Android 12/13 mix rules are OR'ed so EXCLUDE_UID cannot exclude us (see Injector); on 14+
         // re-pinning is a harmless no-op. Move the running uplink recording back to a real input, or
         // the PC hears its own just-sent audio.
@@ -618,7 +633,7 @@ object InjectRuntime {
                         // The old track being released mid-swap returns an error — not a failure; the next round reads the new track.
                         if (this.track !== track) break
                         Log.w(TAG, "AudioTrack.write(silence) returned $n")
-                        failWriter("注入轨道写入失败（静音块 $n）")
+                        failWriter(InjectText.get(R.string.inject_err_write_silence, n))
                         break
                     }
                     offset += n
@@ -634,7 +649,7 @@ object InjectRuntime {
                 if (n <= 0) {
                     if (this.track !== track) break
                     Log.w(TAG, "AudioTrack.write returned $n")
-                    failWriter("注入轨道写入失败（$n）")
+                    failWriter(InjectText.get(R.string.inject_err_write_audio, n))
                     break
                 }
                 offset += n

@@ -1,4 +1,4 @@
-AudioDrop 0.3.0 third-party notices (macOS build)
+AudioDrop 0.3.1 third-party notices (macOS build)
 =================================================
 
 AudioDrop is licensed under the Apache License, Version 2.0 (see LICENSE.txt).

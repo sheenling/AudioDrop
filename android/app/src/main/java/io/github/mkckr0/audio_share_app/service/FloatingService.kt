@@ -919,7 +919,14 @@ class FloatingService : Service() {
                 background = pill(CHIP_IDLE)
                 setOnClickListener { setMode(mode) }
             }
-            val params = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            // Natural text width plus an equal share of the leftover, not 3 equal columns: an equal
+            // split was too narrow for "Phone microphone" at 12sp and wrapped it onto two lines,
+            // leaving that chip taller than its neighbours.
+            val params = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
             params.marginStart = dp(2)
             params.marginEnd = dp(2)
             modeRow.addView(chip, params)
@@ -987,7 +994,12 @@ class FloatingService : Service() {
                 background = pill(CHIP_IDLE)
                 setOnClickListener { toggleSend(which) }
             }
-            val params = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            // Same wrap-then-share width as the receive row above.
+            val params = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
             params.marginStart = dp(2)
             params.marginEnd = dp(2)
             sendRow.addView(chip, params)
@@ -1167,22 +1179,33 @@ class FloatingService : Service() {
         val out = UplinkController.lane(UplinkController.Source.PLAYBACK)
         when (which) {
             SEND_MIC -> {
-                if (mic.isRunning) {
+                if (mic.isRunning && !out.isRunning) {
                     UplinkController.stop(this, UplinkController.Source.MIC)
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    // Android 14+ while-in-use rules: a microphone-type foreground service cannot be
-                    // created without a visible Activity, and overlays are not exempt. Forcing it only
-                    // downgrades the service to untyped, the capture never gets the mic, and the
-                    // process is killed after the timeout. Hand off to the app.
-                    Toast.makeText(this, R.string.float_send_open_app_mic, Toast.LENGTH_SHORT).show()
-                    openApp()
                 } else {
-                    // RECORD_AUDIO must also be requested from a visible Activity; guide there when missing.
-                    if (MicCapture.hasPermission(this)) {
-                        UplinkController.start(this, UplinkController.Source.MIC)
-                    } else {
-                        Toast.makeText(this, R.string.float_send_open_app, Toast.LENGTH_SHORT).show()
-                        openApp()
+                    // Same as the Home card's startOnly(MIC): the phone-output lane stops first, and
+                    // the microphone is remembered as the last source so both the Home master switch
+                    // and the next panel tap reuse it.
+                    if (out.isRunning) {
+                        UplinkController.stop(this, UplinkController.Source.PLAYBACK)
+                    }
+                    prefs.lastUplinkSource = UplinkController.Source.MIC.name
+                    // If the mic was already running alongside the phone output, stopping the output
+                    // above was the whole action; do not ask to open the app for an already-live mic.
+                    if (!mic.isRunning) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                            // Android 14+ while-in-use rules: a microphone-type foreground service cannot be
+                            // created without a visible Activity, and overlays are not exempt. Forcing it only
+                            // downgrades the service to untyped, the capture never gets the mic, and the
+                            // process is killed after the timeout. Hand off to the app.
+                            Toast.makeText(this, R.string.float_send_open_app_mic, Toast.LENGTH_SHORT).show()
+                            openApp()
+                        } else if (MicCapture.hasPermission(this)) {
+                            UplinkController.start(this, UplinkController.Source.MIC)
+                        } else {
+                            // RECORD_AUDIO must also be requested from a visible Activity; guide there when missing.
+                            Toast.makeText(this, R.string.float_send_open_app, Toast.LENGTH_SHORT).show()
+                            openApp()
+                        }
                     }
                 }
             }

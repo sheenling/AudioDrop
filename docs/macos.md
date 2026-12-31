@@ -1,7 +1,7 @@
 # macOS 桌面端（Mac ↔ Android）
 
 AudioDrop 的 macOS 桌面端与 Windows 端职责相同：把 Mac 的声音发给 Android 手机
-（外放或作为虚拟麦克风注入），并把手机麦克风 / 手机外放的声音回传到 Mac。它复用
+（外放或作为虚拟麦克风注入），并把手机麦克风 / 手机输出声的声音回传到 Mac。它复用
 同一套界面、传输实现与线协议（局域网 42730–42732，默认 PCM v2 / Opus，兼容
 PCM v1）；0.3.0 起同样提供可选的**云端中继（AudioDrop Relay）**与**直连
 （Direct LAN）**。页面与控件说明见 [usage.md](usage.md)，协议细节见
@@ -12,7 +12,8 @@ PCM v1）；0.3.0 起同样提供可选的**云端中继（AudioDrop Relay）**�
 | 项目 | 要求 |
 |---|---|
 | 系统 | macOS 12.0（Monterey）及以上；系统声音采集需要 macOS 13+ |
-| 发布包 | `AudioDrop-macos-x64.dmg`（Intel x86_64，0.3.0） |
+| 发布包 | `AudioDrop-macos-x64.dmg`（Intel x86_64，GitHub 最新发布 0.3.0） |
+| 源码版本 | 0.3.1（2026-12-31 已用当前源码构建 x64 DMG 并通过四项单测（macOS 15.8.4）；尚未发布到 GitHub Releases） |
 | Apple Silicon | 通过 Rosetta 2 运行 x64 包，或用 `desktop/build-macos.sh` 构建原生 `arm64` 包 |
 
 1. 打开 DMG，把 `AudioDrop.app` 拖入 Applications，然后启动。
@@ -46,9 +47,12 @@ AudioDrop，然后重启程序。`Info.plist` 已包含 `NSMicrophoneUsageDescri
 
 ## 界面与行为
 
-- 页面与 Windows 端相同（状态 / 发送 / 链路 / 接收 / 设置），另有始终可见的
-  **直连 / Direct** 页；在 设置 打开 **云端中继（AudioDrop Relay）** 后出现
-  **云端 / Cloud** 页。云端与直连的操作步骤见 [usage.md](usage.md)。
+- 页面与 Windows 端相同：侧栏从上到下为 状态 / 发送 / 接收 / 直连 / 云端 /
+  设置。**直连 / Direct** 始终可见；在 设置 打开 **云端中继（AudioDrop Relay）**
+  后出现 **云端 / Cloud** 页。旧的 链路 / Link 页已并入 状态 页（监听地址与端口
+  在 状态 页里改）。侧栏底部是全局的 启动 / 停止 按钮（每页都有）与运行状态、
+  版本号；云端与直连的发布开关在 **发送 / Send** 页底部。云端与直连的操作步骤见
+  [usage.md](usage.md)。
 - 菜单栏为标准的 App 与 Window 菜单（关闭 ⌘W、最小化 ⌘M、退出 ⌘Q），菜单标题
   跟随应用内的 简体中文 / English 设置；退出时停止服务并保存配置。
 - 关闭窗口默认让程序留在 Dock 中继续串流，点 Dock 图标可重新显示窗口；在
@@ -68,7 +72,7 @@ macOS 端只替换采集 / 播放后端与窗口外壳：传输、framer、抖�
 | 麦克风采集 | AUHAL 输入单元（`kAudioUnitSubType_HALOutput`），按设备原生采样率 / 通道数 / float32 送入共享 framer 做声道映射与重采样 |
 | 采集 → 发送 | 共享的 `pcm_v2::framer`（位深、Opus、自适应漂移控制）；实时回调不分配内存、不加锁 |
 | 上行播放 | AUHAL 输出单元 + 200 ms 无锁环形缓冲（满时丢最旧）；设备采样率 ≠ 48 kHz 时用 soxr 重采样，欠载填零 |
-| 设备枚举 | CoreAudio HAL：保存设备 UID，名称取 `kAudioObjectPropertyName`，`default` 解析为系统默认设备 |
+| 设备枚举 | CoreAudio HAL：保存设备 UID（跨重启稳定），名称取 `kAudioObjectPropertyName`；保存的 UID 用 `kAudioHardwarePropertyTranslateUIDToDevice` 解析（限定符为 `CFStringRef`，直接返回 `AudioDeviceID`；未知 UID 返回 `kAudioObjectUnknown`），`default` 解析为系统默认输入/输出设备 |
 | 网络 | 共享的 asio 传输层；地址枚举用 `ifaddrs`，过滤回环、点对点与 169.254 链路本地地址，默认地址按 RFC 1918 私网掩码选取 |
 | 云端中继 / 直连 | 共享的 `relay_client` / `relay_mixer` / `relay_publish` / `direct_peer`；OpenSSL 经 vcpkg 静态链接 |
 | 界面 | 共享的 ImGui 界面（`desktop/app/src/main.cpp`）+ Cocoa 窗口外壳：`imgui_impl_osx` 与 Metal（`CAMetalLayer`）；无 Metal 设备（如部分虚拟机）或 Metal 不可用时回退到 `NSOpenGLView`（OpenGL 3.2 Core）+ `imgui_impl_opengl3` |
@@ -76,6 +80,11 @@ macOS 端只替换采集 / 播放后端与窗口外壳：传输、framer、抖�
 
 - ScreenCaptureKit 排除本进程音频，所以手机两路回传在 Mac 上播放的声音不会被系统
   声音采集再次采到，macOS 上不会出现 Windows 端的「上行设备与采集设备相同」回声警告。
+- 输入（麦克风采集）与上行播放（接收页两路的输出设备）保存的都是 CoreAudio 设备
+  UID；解析时把 UID 作为 `kAudioHardwarePropertyTranslateUIDToDevice` 的限定符传给
+  系统对象，直接取回 `AudioDeviceID`（不是 `AudioValueTranslation`）。设备已移除时
+  解析到 `kAudioObjectUnknown`，该路启动会报设备不可用；`default` / 空值始终解析为
+  当前系统默认设备。
 - `settings.ini` 在 macOS 上先写临时文件再原子 `rename`。
 
 ## 从源码构建

@@ -83,6 +83,7 @@ import io.github.mkckr0.audio_share_app.ui.base.PreferenceScreen
 import io.github.mkckr0.audio_share_app.ui.base.SwitchPreference
 import io.github.mkckr0.audio_share_app.ui.base.rememberIntent
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -308,6 +309,17 @@ fun SettingsScreen(onOpenCloud: () -> Unit = {}) {
             batteryOptimizationState = getBatteryOptimizationState()
             overlayState = isOverlayAllowed()
             ballOn = FloatingService.canShow(context)
+        }
+
+        // The floating panel hides the ball itself ("Hide floating ball"), which flips the pref with
+        // no lifecycle event here — the row kept claiming "Showing" until the user left and came
+        // back. Poll the cheap pref check while this screen is composed so the summary stays true.
+        LaunchedEffect(Unit) {
+            while (true) {
+                delay(1000)
+                overlayState = isOverlayAllowed()
+                ballOn = FloatingService.canShow(context)
+            }
         }
 
         PreferenceCategory(context.getString(R.string.label_background)) {

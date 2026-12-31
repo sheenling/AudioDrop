@@ -61,12 +61,12 @@ the next connection.
 
 Two independent lanes, both optional:
 
-- **本机麦克风** — `AudioRecord` from the phone's microphone. The source is
+- **手机麦克风 / Phone microphone** — `AudioRecord` from the phone's microphone. The source is
   chosen automatically between the raw/unprocessed input and the
   voice-recognition preset (no AGC, no noise suppression); the input device
   (built-in, headset — wired or USB; Bluetooth SCO is not supported) and the
   channel count are selectable.
-- **本机外放** — `AudioPlaybackCapture` through a `MediaProjection`, Android 10+.
+- **手机输出声 / Phone output** — `AudioPlaybackCapture` through a `MediaProjection`, Android 10+.
   It captures other apps' media playback; calls cannot be captured and an app
   may opt out. The 设置 tab can scan which installed apps did.
 
@@ -248,7 +248,8 @@ in the 42730 LAN mode or the cloud relay:
   cloud relay (desktop `relay_mixer`; Android `RelayMixer`), so listening and
   Android injection behave identically.
 - The desktop app runs ADP/1 in `direct_peer.{hpp,cpp}` (asio) and adds a
-  **Direct** page; publishing reuses the Send-page capture tap (codec Opus).
+  **Direct** page; publishing is the publish card on the Send page, which
+  switches the Send-page capture to Opus and publishes that capture tap.
   Android adds `DirectClient` / `DirectService` (foreground service with the
   same dynamic mediaPlayback/microphone/mediaProjection types) /
   `DirectController` and a **直连 / Direct** bottom-navigation tab.

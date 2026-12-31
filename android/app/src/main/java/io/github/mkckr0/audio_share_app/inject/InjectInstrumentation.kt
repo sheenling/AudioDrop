@@ -28,6 +28,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Process
 import android.util.Log
+import io.github.mkckr0.audio_share_app.R
 import io.github.mkckr0.audio_share_app.model.InjectionPrefs
 import io.github.mkckr0.audio_share_app.model.MicPolicy
 import io.github.mkckr0.audio_share_app.model.appSettingsDataStore
@@ -76,7 +77,9 @@ class InjectInstrumentation : Instrumentation() {
                 }
             } catch (t: Throwable) {
                 log("uncaught in instrumentation: $t")
-                InjectRuntime.fail(InjectRuntime.detail.ifBlank { t.javaClass.simpleName })
+                // Report the exception itself. Reusing a non-blank `detail` surfaced the stale
+                // "Policy registered" as the reason after attach() had started, hiding the real cause.
+                InjectRuntime.fail(t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName)
             } finally {
                 finish(Activity.RESULT_OK, Bundle.EMPTY)
             }
@@ -86,6 +89,7 @@ class InjectInstrumentation : Instrumentation() {
     private fun log(text: String) = Log.i(tag, text)
 
     private fun runInjection() {
+        InjectText.init(targetContext)
         val prefs = InjectionPrefs(targetContext)
         // `-e uid 10123[,10124]` overrides whatever the UI stored; the PC script passes it so the
         // phone does not have to be unlocked while the command runs.
@@ -104,11 +108,11 @@ class InjectInstrumentation : Instrumentation() {
         log("sdk=${Build.VERSION.SDK_INT} self=${Process.myUid()} policy=$policy allApps=$allApps targets=$uids")
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            InjectRuntime.fail("注入需要 Android 12 及以上")
+            InjectRuntime.fail(InjectText.get(R.string.inject_unsupported))
             return
         }
         if (!allApps && uids.isEmpty()) {
-            InjectRuntime.fail("「跟随应用」还没有勾选任何应用")
+            InjectRuntime.fail(InjectText.get(R.string.inject_err_no_targets))
             return
         }
 
@@ -119,21 +123,21 @@ class InjectInstrumentation : Instrumentation() {
             null
         }
         if (automation == null) {
-            InjectRuntime.fail("拿不到 UiAutomation（没有通过 adb 启动？）")
+            InjectRuntime.fail(InjectText.get(R.string.inject_err_no_uiautomation))
             return
         }
         try {
             automation.adoptShellPermissionIdentity(*adopt)
         } catch (t: Throwable) {
-            InjectRuntime.fail("adoptShellPermissionIdentity 失败: ${t.javaClass.simpleName}")
+            InjectRuntime.fail(InjectText.get(R.string.inject_err_adopt_failed, t.javaClass.simpleName))
             return
         }
         if (targetContext.checkSelfPermission(adopt[0]) != PackageManager.PERMISSION_GRANTED) {
-            InjectRuntime.fail("未取得 MODIFY_AUDIO_ROUTING（该 ROM 拒绝了 shell 身份）")
+            InjectRuntime.fail(InjectText.get(R.string.inject_err_no_route_permission))
             return
         }
 
-        InjectRuntime.markWaiting("正在注册音频策略…")
+        InjectRuntime.markWaiting(InjectText.get(R.string.inject_detail_registering))
         InjectRuntime.gain = prefs.gainPercent / 100f
         // Settings → inject resampling. Must be set before attach(): attach uses this switch to
         // decide whether non-48 kHz streams are accepted. It lives in the app_settings DataStore
@@ -161,7 +165,7 @@ class InjectInstrumentation : Instrumentation() {
         }
         val track = session.track
         if (track == null) {
-            InjectRuntime.fail("策略已注册，但系统没有给出注入通道（createAudioTrackSource 返回 null）")
+            InjectRuntime.fail(InjectText.get(R.string.inject_err_no_track))
             session.unregister(targetContext)
             return
         }

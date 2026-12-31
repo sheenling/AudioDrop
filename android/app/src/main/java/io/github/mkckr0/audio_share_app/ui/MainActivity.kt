@@ -29,6 +29,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import io.github.mkckr0.audio_share_app.audio.PlaybackCapture
+import io.github.mkckr0.audio_share_app.inject.InjectText
 import io.github.mkckr0.audio_share_app.service.FloatingService
 import io.github.mkckr0.audio_share_app.service.PlaybackService
 import io.github.mkckr0.audio_share_app.ui.screen.MainScreen
@@ -41,6 +42,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Static strings for the inject subsystem live outside the UI (instrumentation/writer threads).
+        InjectText.init(this)
 
         // If the previous process was killed while 本机外放 had muted STREAM_MUSIC, put the saved
         // volume back before the UI (or the user) has to notice a silent phone.
